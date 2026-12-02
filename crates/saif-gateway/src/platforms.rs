@@ -74,7 +74,11 @@ pub fn builtin_platform_specs() -> Vec<PlatformSpec> {
         PlatformSpec {
             id: "whatsapp_cloud",
             display_name: "WhatsApp Cloud API",
-            secret_env_vars: &["WHATSAPP_CLOUD_TOKEN", "WHATSAPP_PHONE_NUMBER_ID"],
+            secret_env_vars: &[
+                "WHATSAPP_ACCESS_TOKEN",
+                "WHATSAPP_CLOUD_TOKEN",
+                "WHATSAPP_PHONE_NUMBER_ID",
+            ],
             max_chars: 4096,
             supports_edit: false,
             webhook_only: true,
@@ -436,25 +440,65 @@ pub fn parse_inbound_webhook(
                 routed_profile,
             }
         }
-        "whatsapp_cloud" => {
-            let msg = payload
-                .pointer("/entry/0/changes/0/value/messages/0")
-                .unwrap_or(payload);
-            let user_id = s_at(msg, "/from").unwrap_or_default();
-            let text = s_at(msg, "/text/body")
-                .or_else(|| s_at(msg, "/text"))
-                .unwrap_or_default();
-            if user_id.is_empty() || text.is_empty() {
-                return Ok(None);
-            }
-            InboundPlatformEvent {
-                platform: p,
-                chat_id: user_id.clone(),
-                user_id,
-                thread_id: None,
-                text,
-                is_dm: true,
-                routed_profile,
+        "whatsapp" | "whatsapp_cloud" => {
+            if let Some(msg) = payload.pointer("/entry/0/changes/0/value/messages/0") {
+                let user_id = s_at(msg, "/from").unwrap_or_default();
+                let text = s_at(msg, "/text/body")
+                    .or_else(|| s_at(msg, "/text"))
+                    .unwrap_or_default();
+                if user_id.is_empty() || text.is_empty() {
+                    return Ok(None);
+                }
+                InboundPlatformEvent {
+                    platform: p,
+                    chat_id: user_id.clone(),
+                    user_id,
+                    thread_id: None,
+                    text,
+                    is_dm: true,
+                    routed_profile,
+                }
+            } else if p == "whatsapp_cloud" {
+                let user_id = s_at(payload, "/from").unwrap_or_default();
+                let text = s_at(payload, "/text/body")
+                    .or_else(|| s_at(payload, "/text"))
+                    .unwrap_or_default();
+                if user_id.is_empty() || text.is_empty() {
+                    return Ok(None);
+                }
+                InboundPlatformEvent {
+                    platform: p,
+                    chat_id: user_id.clone(),
+                    user_id,
+                    thread_id: None,
+                    text,
+                    is_dm: true,
+                    routed_profile,
+                }
+            } else {
+                let chat_id = s_at(payload, "/chat_id")
+                    .or_else(|| s_at(payload, "/from"))
+                    .unwrap_or_else(|| "default".to_string());
+                let user_id = s_at(payload, "/user_id")
+                    .or_else(|| s_at(payload, "/from"))
+                    .unwrap_or_else(|| chat_id.clone());
+                let text = s_at(payload, "/text/body")
+                    .or_else(|| s_at(payload, "/text"))
+                    .or_else(|| s_at(payload, "/prompt"))
+                    .or_else(|| s_at(payload, "/message"))
+                    .unwrap_or_default();
+                if text.is_empty() {
+                    return Ok(None);
+                }
+                InboundPlatformEvent {
+                    platform: p,
+                    chat_id,
+                    user_id,
+                    thread_id: None,
+                    text,
+                    is_dm: true,
+                    routed_profile,
+                }
             }
         }
         "matrix" => {
@@ -644,6 +688,33 @@ pub fn build_outbound_request(
                 body: json!({ "channel": chat_id, "text": text }),
             })
         }
+        "whatsapp" | "whatsapp_cloud" => {
+            let token = secrets
+                .require_secret("WHATSAPP_ACCESS_TOKEN")
+                .map_err(|e| e.to_string())?;
+            let phone_id = secrets
+                .require_secret("WHATSAPP_PHONE_NUMBER_ID")
+                .map_err(|e| e.to_string())?;
+            let base = secrets
+                .get_secret("WHATSAPP_API_BASE")
+                .unwrap_or_else(|| "https://graph.facebook.com".to_string());
+            let base = base.trim_end_matches('/');
+            headers.insert("Authorization".into(), format!("Bearer {token}"));
+            Ok(OutboundHttpSpec {
+                url: format!("{base}/v21.0/{phone_id}/messages"),
+                headers,
+                body: json!({
+                    "messaging_product": "whatsapp",
+                    "recipient_type": "individual",
+                    "to": chat_id,
+                    "type": "text",
+                    "text": {
+                        "preview_url": false,
+                        "body": text
+                    }
+                }),
+            })
+        }
         "mattermost" => {
             let base = secrets
                 .require_secret("MATTERMOST_URL")
@@ -663,5 +734,73 @@ pub fn build_outbound_request(
             headers,
             body: json!({ "chat_id": chat_id, "text": text }),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whatsapp_outbound_request_builds_graph_api_v21_spec() {
+        let mut map = BTreeMap::new();
+        map.insert("WHATSAPP_ACCESS_TOKEN".into(), "wa-token-1".into());
+        map.insert("WHATSAPP_PHONE_NUMBER_ID".into(), "99887766".into());
+        let scope = SecretScope::from_map(map.clone(), false, true);
+
+        for platform in ["whatsapp", "whatsapp_cloud"] {
+            let spec = build_outbound_request(
+                platform,
+                &scope,
+                "62812345678",
+                &DeliveryAction::SendMessage {
+                    text: "Assalamualaikum".into(),
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                spec.url,
+                "https://graph.facebook.com/v21.0/99887766/messages"
+            );
+            assert_eq!(
+                spec.headers.get("Authorization").map(String::as_str),
+                Some("Bearer wa-token-1")
+            );
+            assert_eq!(
+                spec.body,
+                json!({
+                    "messaging_product": "whatsapp",
+                    "recipient_type": "individual",
+                    "to": "62812345678",
+                    "type": "text",
+                    "text": {
+                        "preview_url": false,
+                        "body": "Assalamualaikum"
+                    }
+                })
+            );
+        }
+
+        map.insert("WHATSAPP_API_BASE".into(), "http://127.0.0.1:18080/".into());
+        let custom_scope = SecretScope::from_map(map, false, true);
+        let spec = build_outbound_request(
+            "whatsapp_cloud",
+            &custom_scope,
+            "62812345678",
+            &DeliveryAction::InterimSend {
+                text: "Queued".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(spec.url, "http://127.0.0.1:18080/v21.0/99887766/messages");
+
+        let empty_scope = SecretScope::empty(false, true);
+        assert!(build_outbound_request(
+            "whatsapp_cloud",
+            &empty_scope,
+            "62812345678",
+            &DeliveryAction::SendMessage { text: "hi".into() },
+        )
+        .is_err());
     }
 }

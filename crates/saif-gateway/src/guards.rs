@@ -1,6 +1,122 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+/// Optional callback invoked when `/approve [id]` or `/deny [id]` arrives via a gateway control bypass.
+/// Arguments: `(home_dir, session_id, approved, request_id) -> reply_message`.
+pub type ApprovalControlCallback =
+    Arc<dyn Fn(Option<&Path>, &str, bool, Option<&str>) -> String + Send + Sync>;
+
+/// Optional callback invoked when an active turn begins so a session approval notifier can be registered.
+/// Returning an RAII guard causes the notifier to be unregistered automatically when dropped at turn end.
+pub type ApprovalNotifierCallback = Arc<
+    dyn Fn(Option<&Path>, &str, Arc<dyn Fn(String) + Send + Sync>) -> Option<Box<dyn Send + Sync>>
+        + Send
+        + Sync,
+>;
+
+/// Pluggable approval callbacks used by gateway adapters and `GatewayMultiplexer`.
+#[derive(Clone, Default)]
+pub struct ApprovalHooks {
+    pub on_control: Option<ApprovalControlCallback>,
+    pub on_register_notifier: Option<ApprovalNotifierCallback>,
+}
+
+impl std::fmt::Debug for ApprovalHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalHooks")
+            .field("has_control_hook", &self.on_control.is_some())
+            .field("has_notifier_hook", &self.on_register_notifier.is_some())
+            .finish()
+    }
+}
+
+/// Extract an optional request ID from `/approve <id>` or `/deny <id>`.
+pub fn extract_approval_request_id(text: &str) -> Option<&str> {
+    let mut parts = text.split_whitespace();
+    let _cmd = parts.next()?;
+    parts.next().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Shared gateway control command dispatcher for `/stop`, `/new`, `/steer`, `/status`, `/queue`,
+/// `/approve`, and `/deny`.
+pub fn execute_control_command(
+    guard: &Mutex<BusyMessageGuard>,
+    session_key: &str,
+    cmd: ControlCommand,
+    raw_text: &str,
+    home_dir: Option<&Path>,
+    approval_hooks: &ApprovalHooks,
+) -> String {
+    let (reply_or_sid, is_approval) = {
+        let Ok(mut g) = guard.lock() else {
+            return "Gateway guard unavailable.".to_string();
+        };
+        match cmd {
+            ControlCommand::Stop => {
+                let msg = if g.cancel_active(session_key) {
+                    "Stopped active turn.".to_string()
+                } else {
+                    "No active turn running.".to_string()
+                };
+                (msg, false)
+            }
+            ControlCommand::New => {
+                let gen = g.reset_session(session_key);
+                (format!("Started fresh session (generation {gen})."), false)
+            }
+            ControlCommand::Steer => {
+                let msg = extract_steer_text(raw_text).unwrap_or("");
+                let reply = if msg.is_empty() {
+                    "Usage: /steer <instruction>".to_string()
+                } else if g.send_steer(session_key, msg.to_string()) {
+                    "Steering active turn.".to_string()
+                } else {
+                    "No active turn to steer.".to_string()
+                };
+                (reply, false)
+            }
+            ControlCommand::Status => (
+                format!(
+                    "Session: {} | active={} | queued={}",
+                    g.effective_session_id(session_key),
+                    g.is_active(session_key),
+                    g.queued_len(session_key)
+                ),
+                false,
+            ),
+            ControlCommand::Queue => (
+                format!("Queued messages: {}", g.queued_len(session_key)),
+                false,
+            ),
+            ControlCommand::Approve | ControlCommand::Deny => {
+                (g.effective_session_id(session_key), true)
+            }
+        }
+    };
+
+    if !is_approval {
+        return reply_or_sid;
+    }
+
+    let approved = matches!(cmd, ControlCommand::Approve);
+    let req_id = extract_approval_request_id(raw_text);
+    if let Some(cb) = &approval_hooks.on_control {
+        return cb(home_dir, &reply_or_sid, approved, req_id);
+    }
+
+    let verb = if approved { "approve" } else { "deny" };
+    match req_id {
+        Some(id) => format!(
+            "No interactive approval broker attached; cannot {verb} '{id}' for session {reply_or_sid}."
+        ),
+        None => format!(
+            "No interactive approval broker attached; cannot {verb} pending request for session {reply_or_sid}."
+        ),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlCommand {
