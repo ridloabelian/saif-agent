@@ -1,3 +1,4 @@
+pub mod approval;
 pub mod config;
 pub mod i18n;
 pub mod migrate;
@@ -6,6 +7,11 @@ pub mod redact;
 pub mod secrets;
 pub mod skin;
 pub mod upstream;
+
+pub use approval::{
+    parse_approval_command, ApprovalBroker, ApprovalNotifier, ApprovalOutcome, PendingApprovalInfo,
+    SessionApprovalGuard,
+};
 
 pub use config::{
     atomic_tmp_suffix, atomic_yaml_write, expand_env_placeholders, load_cli_config, load_config,

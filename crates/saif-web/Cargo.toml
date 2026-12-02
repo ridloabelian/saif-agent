@@ -21,3 +21,8 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+saif-plugins = { path = "../saif-plugins" }
+saif-tools = { path = "../saif-tools" }
+tempfile.workspace = true

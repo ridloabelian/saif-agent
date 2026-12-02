@@ -33,6 +33,10 @@ pub struct McpServerEntry {
     pub command: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -224,6 +228,7 @@ impl Default for MemorySection {
 pub struct SecuritySection {
     pub approval_mode: String,
     pub allow_private_urls: bool,
+    pub approval_timeout_seconds: u64,
 }
 
 impl Default for SecuritySection {
@@ -231,6 +236,7 @@ impl Default for SecuritySection {
         Self {
             approval_mode: "ask".to_string(),
             allow_private_urls: false,
+            approval_timeout_seconds: 120,
         }
     }
 }
@@ -765,5 +771,47 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn security_approval_timeout_and_http_mcp_entry_defaults() {
+        let defaults = SaifConfig::default();
+        assert_eq!(defaults.security.approval_timeout_seconds, 120);
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut own = BTreeMap::new();
+        own.insert("MCP_AUTH".to_string(), "tok-xyz".to_string());
+        let scoped = SecretScope::from_map(own, false, true);
+        fs::write(
+            tmp.path().join("config.yaml"),
+            r#"
+security:
+  approval_mode: interactive
+mcp_servers:
+  remote_http:
+    url: "https://mcp.example.test/mcp"
+    headers:
+      Authorization: "Bearer ${MCP_AUTH}"
+  legacy_stdio:
+    command: "npx"
+    args: "-y @demo/mcp"
+"#,
+        )
+        .unwrap();
+
+        let cfg = load_effective_saif_config(tmp.path(), Some(&scoped)).unwrap();
+        assert_eq!(cfg.security.approval_mode, "interactive");
+        assert_eq!(cfg.security.approval_timeout_seconds, 120);
+        let http = &cfg.mcp_servers["remote_http"];
+        assert_eq!(http.url.as_deref(), Some("https://mcp.example.test/mcp"));
+        assert_eq!(
+            http.headers.get("Authorization").map(String::as_str),
+            Some("Bearer tok-xyz")
+        );
+        let stdio = &cfg.mcp_servers["legacy_stdio"];
+        assert_eq!(stdio.command, "npx");
+        assert_eq!(stdio.args, vec!["-y", "@demo/mcp"]);
+        assert_eq!(stdio.url, None);
+        assert!(stdio.headers.is_empty());
     }
 }

