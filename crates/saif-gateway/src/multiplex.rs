@@ -79,6 +79,14 @@ impl GatewayMultiplexer {
         self.slots.values().cloned().collect()
     }
 
+    /// Read a secret from the default profile slot's fail-closed `SecretScope`
+    /// (used for gateway-level `API_SERVER_KEY` / `WEBHOOK_SECRET` gates).
+    pub fn default_secret(&self, key: &str) -> Option<String> {
+        self.slots
+            .get(&self.default_profile)
+            .and_then(|slot| slot.profile.secrets.get_secret(key))
+    }
+
     /// Detect shared platform bot credentials across distinct profiles (`_adapter_credential_fingerprint`).
     pub fn preflight_credential_conflicts(&self) -> Result<(), String> {
         let mut seen: HashMap<(String, String), String> = HashMap::new();
@@ -191,7 +199,11 @@ impl GatewayMultiplexer {
                             "Session {} | active={} | queued={}",
                             guard.effective_session_id(&identity.session_key),
                             guard.is_active(&identity.session_key),
-                            guard.queue_len(&identity.session_key)
+                            guard.queued_len(&identity.session_key)
+                        ),
+                        ControlCommand::Queue => format!(
+                            "Queued messages: {}",
+                            guard.queued_len(&identity.session_key)
                         ),
                         other => format!("Control acknowledged: {other:?}"),
                     }
@@ -378,7 +390,128 @@ pub fn render_service_unit(
              <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n</dict></plist>\n"
         ),
         ServiceKind::WindowsTask => format!(
-            "schtasks /Create /TN \"SaifAgentGateway\" /SC ONLOGON /RL HIGHEST /TR \"\\\"{bin}\\\" gateway run --listen {listen}\" /F\n"
+            "schtasks /Create /TN \"SaifAgentGateway\" /SC ONLOGON /RL HIGHEST /TR \"cmd.exe /c set \\\"SAIF_HOME={root}\\\"&& \\\"{bin}\\\" gateway run --listen {listen}\" /F\n"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use saif_config::SecretScope;
+    use saif_plugins::HookRegistry;
+    use saif_tools::ToolRegistry;
+    use tempfile::TempDir;
+
+    fn slot_for(
+        name: &str,
+        root: &Path,
+        secrets: &[(&str, &str)],
+        is_default: bool,
+    ) -> Arc<ProfileScope> {
+        let map: BTreeMap<String, String> = secrets
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        Arc::new(ProfileScope {
+            profile_name: name.to_string(),
+            home_dir: root.join(name),
+            root_dir: root.to_path_buf(),
+            is_default,
+            secrets: SecretScope::from_map(map, is_default, true),
+        })
+    }
+
+    fn runner(profile: &Arc<ProfileScope>, cfg: &Arc<SaifConfig>) -> AgentRunner {
+        AgentRunner::new(
+            Arc::clone(profile),
+            Arc::clone(cfg),
+            ToolRegistry::new(),
+            None,
+            HookRegistry::new(),
+        )
+    }
+
+    #[test]
+    fn default_secret_reads_default_slot_only() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = Arc::new(SaifConfig::default());
+        let p_default = slot_for("default", tmp.path(), &[("API_SERVER_KEY", "dk")], true);
+        let p_other = slot_for("coder", tmp.path(), &[("ONLY_CODER_SECRET", "cs")], false);
+        let mut mux = GatewayMultiplexer::new("default");
+        mux.add_slot(
+            Arc::clone(&p_default),
+            Arc::clone(&cfg),
+            runner(&p_default, &cfg),
+        );
+        mux.add_slot(
+            Arc::clone(&p_other),
+            Arc::clone(&cfg),
+            runner(&p_other, &cfg),
+        );
+        assert_eq!(mux.default_secret("API_SERVER_KEY").as_deref(), Some("dk"));
+        assert_eq!(mux.default_secret("ONLY_CODER_SECRET"), None);
+        assert_eq!(
+            GatewayMultiplexer::new("missing").default_secret("API_SERVER_KEY"),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_task_unit_exports_saif_home() {
+        let unit = render_service_unit(
+            ServiceKind::WindowsTask,
+            Path::new("C:\\saif\\saif.exe"),
+            Path::new("C:\\Users\\me\\.saif"),
+            "127.0.0.1:8788".parse::<SocketAddr>().unwrap(),
+        );
+        assert!(unit.contains("SAIF_HOME=C:\\Users\\me\\.saif"), "{unit}");
+        assert!(unit.contains("gateway run --listen 127.0.0.1:8788"));
+        assert!(unit.starts_with("schtasks /Create"));
+    }
+
+    #[tokio::test]
+    async fn queue_control_reports_real_pending_length() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = Arc::new(SaifConfig::default());
+        let p_default = slot_for("default", tmp.path(), &[], true);
+        let mut mux = GatewayMultiplexer::new("default");
+        mux.add_slot(
+            Arc::clone(&p_default),
+            Arc::clone(&cfg),
+            runner(&p_default, &cfg),
+        );
+        let slot = mux.slots().remove(0);
+
+        let payload = serde_json::json!({
+            "channel_id": "ch_q",
+            "author": { "id": "u1" },
+            "content": "/queue"
+        });
+        let key = {
+            let ev = parse_inbound_webhook("discord", &payload).unwrap().unwrap();
+            resolve_identity(
+                "discord",
+                "default",
+                None,
+                &ev.chat_id,
+                &ev.user_id,
+                None,
+                ev.is_dm,
+            )
+            .session_key
+        };
+        {
+            let mut g = slot.guard.lock().unwrap();
+            g.mark_active(&key);
+            g.admit(&key, "queued-one");
+            g.admit(&key, "queued-two");
+        }
+        let out = mux
+            .handle_inbound_event("discord", &payload, tmp.path())
+            .await
+            .unwrap();
+        assert_eq!(out.delivery_action_kind, "control_bypass");
+        assert_eq!(out.chunks, vec!["Queued messages: 2".to_string()]);
     }
 }

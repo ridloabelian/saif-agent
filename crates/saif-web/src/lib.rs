@@ -89,7 +89,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
   <section id="tab-terminal" class="panel">
     <pre id="pty-screen"></pre>
     <input id="pty-cmd" placeholder="Type shell input + Enter..." onkeydown="if(event.key==='Enter')sendPty()" />
-    <button onclick="connectPty()">Reconnect PTY (80x24 RESIZE)</button>
+    <button onclick="connectPty()">Reconnect PTY (100x30 RESIZE)</button>
   </section>
   <section id="tab-kanban" class="panel">
     <div style="display:flex;gap:8px;"><input id="kb-title" placeholder="New task title..." /><button onclick="createKanban()">Create Task</button></div>
@@ -118,14 +118,75 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
       if (name === 'config') loadConfig();
     }
     let ws, pty;
+    const chatLines = [];
+    let chatStreaming = false;
+    function renderChat() {
+      const el = document.getElementById('chat-log');
+      el.textContent = chatLines.join('\n');
+      el.scrollTop = el.scrollHeight;
+    }
+    // Mirrors DashboardUiState::apply_event for browsers where the WASM module is unavailable.
+    function chatApplyJs(ev) {
+      switch (ev.type) {
+        case 'message_delta':
+          if (chatStreaming && chatLines.length) chatLines[chatLines.length - 1] += ev.delta;
+          else chatLines.push(ev.delta);
+          chatStreaming = true;
+          break;
+        case 'message_complete':
+          if (chatStreaming && chatLines.length) chatLines[chatLines.length - 1] = ev.content;
+          else chatLines.push(ev.content);
+          chatStreaming = false;
+          break;
+        case 'tool_start':
+          chatStreaming = false;
+          chatLines.push('[tool start: ' + ev.name + ']');
+          break;
+        case 'tool_complete':
+          chatStreaming = false;
+          chatLines.push('[tool ' + ev.name + ': ' + (ev.ok ? 'ok' : 'err') + ']');
+          break;
+        case 'request_cancel':
+          chatStreaming = false;
+          break;
+        default: break;
+      }
+    }
+    function chatApply(ev) {
+      const transcript = wasmApplyEvent(JSON.stringify(ev));
+      if (transcript !== null) {
+        chatLines.length = 0;
+        if (transcript) chatLines.push(...transcript.split('\n'));
+      } else {
+        chatApplyJs(ev);
+      }
+      renderChat();
+    }
+    // Injects a standalone line (user prompt / error / status) without clobbering a streaming reply.
+    function chatNotice(text) {
+      chatApply({ type: 'request_cancel', request_id: 'ui' });
+      chatApply({ type: 'message_complete', session_id: 'web-main', content: text });
+    }
     function connectWs() {
       const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
       ws = new WebSocket(proto + location.host + '/ws?token=' + encodeURIComponent(tok));
-      ws.onmessage = e => { document.getElementById('chat-log').textContent += '\n' + e.data; };
+      ws.onmessage = e => {
+        let msg;
+        try { msg = JSON.parse(e.data); } catch (_) { return; }
+        if (msg.method === 'event' && msg.params && msg.params.type) {
+          chatApply(msg.params);
+        } else if (msg.error) {
+          chatNotice('[error ' + msg.error.code + ': ' + msg.error.message + ']');
+        }
+      };
+      ws.onclose = () => chatNotice('[disconnected]');
     }
     function sendChat() {
       const el = document.getElementById('chat-input');
-      if (ws && el.value) ws.send(JSON.stringify({ jsonrpc:'2.0', id: Date.now(), method:'prompt.submit', params:{ session_id:'web-main', prompt:el.value, steer:false } }));
+      if (ws && el.value) {
+        chatNotice('> ' + el.value);
+        ws.send(JSON.stringify({ jsonrpc:'2.0', id: Date.now(), method:'prompt.submit', params:{ session_id:'web-main', prompt:el.value, steer:false } }));
+      }
       el.value = '';
     }
     let saifWasm = null;
@@ -139,20 +200,28 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
         if (saifWasm.saif_ui_init) saifWasm.saif_ui_init();
       } catch (_) {}
     }
-    function wasmFeedPty(text) {
-      if (!saifWasm || !saifWasm.saif_wasm_alloc || !saifWasm.saif_ui_feed_pty) return null;
+    // Copies `text` into WASM memory, calls `fnName(ptr, len)`, and returns the module's output buffer.
+    function wasmCallText(fnName, text) {
+      if (!saifWasm || !saifWasm.saif_wasm_alloc || !saifWasm[fnName]) return null;
       const bytes = new TextEncoder().encode(text);
-      const ptr = saifWasm.saif_wasm_alloc(Math.max(bytes.length, 1));
+      const cap = Math.max(bytes.length, 1);
+      const ptr = saifWasm.saif_wasm_alloc(cap);
       new Uint8Array(saifWasm.memory.buffer, ptr, bytes.length).set(bytes);
-      const outLen = saifWasm.saif_ui_feed_pty(ptr, bytes.length);
-      saifWasm.saif_wasm_dealloc(ptr, Math.max(bytes.length, 1));
+      const outLen = saifWasm[fnName](ptr, bytes.length);
+      saifWasm.saif_wasm_dealloc(ptr, cap);
       const outPtr = saifWasm.saif_ui_output_ptr();
       return new TextDecoder().decode(new Uint8Array(saifWasm.memory.buffer, outPtr, outLen));
     }
+    function wasmFeedPty(text) { return wasmCallText('saif_ui_feed_pty', text); }
+    // Returns the full transcript (joined by newlines) after applying one GatewayEvent, or null without WASM.
+    function wasmApplyEvent(json) { return wasmCallText('saif_ui_apply_event', json); }
     function connectPty() {
       const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
       pty = new WebSocket(proto + location.host + '/api/pty?token=' + encodeURIComponent(tok));
-      pty.onopen = () => pty.send('\x1b[RESIZE:100;30]');
+      pty.onopen = () => {
+        if (saifWasm && saifWasm.saif_ui_resize) saifWasm.saif_ui_resize(100, 30);
+        pty.send('\x1b[RESIZE:100;30]');
+      };
       pty.onmessage = async e => {
         const t = e.data instanceof Blob ? await e.data.text() : e.data;
         const screen = document.getElementById('pty-screen');
@@ -264,8 +333,13 @@ async fn not_found_handler() -> Response {
     (StatusCode::NOT_FOUND, "Not Found").into_response()
 }
 
-async fn health_handler() -> Json<Value> {
-    Json(json!({ "status": "ok" }))
+/// Liveness probe. CORS-open so the Tauri desktop shell (`tauri://localhost` origin) can poll it
+/// with a standard CORS `fetch`; it exposes no data beyond `{"status":"ok"}`.
+async fn health_handler() -> impl IntoResponse {
+    (
+        [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")],
+        Json(json!({ "status": "ok" })),
+    )
 }
 
 async fn status_handler(
@@ -800,4 +874,44 @@ pub fn parse_pty_resize(frame: &str) -> Option<(u16, u16)> {
     let cols = cols_s.trim().parse::<u16>().ok()?;
     let rows = rows_s.trim().parse::<u16>().ok()?;
     Some((cols, rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_pty_resize_accepts_hermes_frames_only() {
+        assert_eq!(parse_pty_resize("\x1b[RESIZE:100;30]"), Some((100, 30)));
+        assert_eq!(parse_pty_resize("\x1b[RESIZE: 80 ; 24 ]"), Some((80, 24)));
+        assert_eq!(parse_pty_resize("\x1b[RESIZE:abc;30]"), None);
+        assert_eq!(parse_pty_resize("ls -la\n"), None);
+    }
+
+    #[test]
+    fn dashboard_wires_wasm_resize_events_and_chat_formatting() {
+        // PTY size handshake keeps the WASM grid and the backend PTY at 100x30.
+        assert!(DASHBOARD_HTML.contains("saif_ui_resize(100, 30)"));
+        assert!(DASHBOARD_HTML.contains("pty.send('\\x1b[RESIZE:100;30]')"));
+        // `/ws` GatewayEvent frames flow through the WASM runtime and render in #chat-log.
+        assert!(DASHBOARD_HTML.contains("saif_ui_apply_event"));
+        assert!(DASHBOARD_HTML.contains("msg.method === 'event'"));
+        assert!(DASHBOARD_HTML.contains("[tool start: "));
+        assert!(DASHBOARD_HTML.contains("getElementById('chat-log')"));
+    }
+
+    #[test]
+    fn embedded_wasm_asset_is_a_real_module_exporting_ui_entrypoints() {
+        assert!(WASM_BYTES.starts_with(b"\0asm"));
+        let haystack = String::from_utf8_lossy(WASM_BYTES);
+        for export in [
+            "saif_ui_init",
+            "saif_ui_resize",
+            "saif_ui_feed_pty",
+            "saif_ui_apply_event",
+            "saif_ui_output_ptr",
+        ] {
+            assert!(haystack.contains(export), "missing wasm export {export}");
+        }
+    }
 }

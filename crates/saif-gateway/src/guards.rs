@@ -86,11 +86,16 @@ impl BusyMessageGuard {
         self.active_sessions.contains(session_key)
     }
 
-    pub fn queue_len(&self, session_key: &str) -> usize {
+    /// Number of messages waiting behind the active turn for `session_key`.
+    pub fn queued_len(&self, session_key: &str) -> usize {
         self.pending_queues
             .get(session_key)
             .map(Vec::len)
             .unwrap_or(0)
+    }
+
+    pub fn queue_len(&self, session_key: &str) -> usize {
+        self.queued_len(session_key)
     }
 
     pub fn mark_active(&mut self, session_key: &str) {
@@ -171,5 +176,36 @@ impl BusyMessageGuard {
             return BusyDecision::Queued { position: q.len() };
         }
         BusyDecision::ExecuteImmediately
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_len_tracks_pending_messages_and_drains() {
+        let mut guard = BusyMessageGuard::default();
+        let key = "agent:default:telegram:1";
+        assert_eq!(guard.queued_len(key), 0);
+        assert_eq!(guard.admit(key, "first"), BusyDecision::ExecuteImmediately);
+        guard.mark_active(key);
+        assert_eq!(
+            guard.admit(key, "second"),
+            BusyDecision::Queued { position: 1 }
+        );
+        assert_eq!(
+            guard.admit(key, "third"),
+            BusyDecision::Queued { position: 2 }
+        );
+        assert_eq!(guard.queued_len(key), 2);
+        assert_eq!(guard.queue_len(key), 2);
+        assert_eq!(
+            guard.admit(key, "/queue"),
+            BusyDecision::ControlBypass(ControlCommand::Queue)
+        );
+        assert_eq!(guard.queued_len(key), 2);
+        assert_eq!(guard.pop_next_queued(key).as_deref(), Some("second"));
+        assert_eq!(guard.queued_len(key), 1);
     }
 }
