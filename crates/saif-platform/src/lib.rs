@@ -193,8 +193,10 @@ pub fn pid_exists(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    if cfg!(target_os = "linux") && Path::new(&format!("/proc/{pid}")).exists() {
-        return !is_zombie(pid);
+    if cfg!(target_os = "linux") {
+        // `/proc` is authoritative on Linux: a missing entry means the PID is gone, so never fall
+        // through to `kill -0` (which can also succeed against unrelated permission semantics).
+        return Path::new(&format!("/proc/{pid}")).exists() && !is_zombie(pid);
     }
     std::process::Command::new("kill")
         .args(["-0", &pid.to_string()])
@@ -223,8 +225,12 @@ fn is_zombie(pid: u32) -> bool {
         .is_some_and(|ch| ch == 'Z')
 }
 
-/// Snapshot direct + transitive child PIDs on Linux via `/proc/*/stat` PPID walk.
+/// Snapshot direct + transitive child PIDs on Linux via `/proc/*/stat` PPID walk
+/// (macOS falls back to a breadth-first `pgrep -P <pid>` walk).
 pub fn snapshot_descendant_pids(root_pid: u32) -> Vec<u32> {
+    if cfg!(target_os = "macos") {
+        return snapshot_descendant_pids_pgrep(root_pid);
+    }
     if !cfg!(target_os = "linux") {
         return Vec::new();
     }
@@ -251,6 +257,31 @@ pub fn snapshot_descendant_pids(root_pid: u32) -> Vec<u32> {
     while let Some(parent) = queue.pop() {
         for &(pid, ppid) in &children_map {
             if ppid == parent && seen.insert(pid) {
+                descendants.push(pid);
+                queue.push(pid);
+            }
+        }
+    }
+    descendants
+}
+
+/// Breadth-first `pgrep -P <pid>` walk used where `/proc` is unavailable (macOS).
+fn snapshot_descendant_pids_pgrep(root_pid: u32) -> Vec<u32> {
+    let mut descendants = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::from([root_pid]);
+    let mut queue = vec![root_pid];
+    while let Some(parent) = queue.pop() {
+        let Ok(out) = std::process::Command::new("pgrep")
+            .args(["-P", &parent.to_string()])
+            .output()
+        else {
+            break;
+        };
+        for pid in String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .filter_map(|tok| tok.parse::<u32>().ok())
+        {
+            if seen.insert(pid) {
                 descendants.push(pid);
                 queue.push(pid);
             }
@@ -352,6 +383,51 @@ mod tests {
     fn which_finds_sh_on_unix() {
         #[cfg(unix)]
         assert!(ExecutableResolver::which("sh").is_some());
+    }
+
+    #[test]
+    fn dead_pid_is_not_reported_alive() {
+        #[cfg(unix)]
+        {
+            let mut child = std::process::Command::new("true")
+                .spawn()
+                .expect("spawn true");
+            let pid = child.id();
+            child.wait().expect("reap true");
+            assert!(!pid_exists(pid));
+            assert!(!pid_exists(0));
+            assert!(pid_exists(std::process::id()));
+        }
+    }
+
+    #[test]
+    fn descendant_snapshot_finds_grandchild() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", "sleep 30 & wait"])
+                .spawn()
+                .expect("spawn sh");
+            let pid = child.id();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut found = Vec::new();
+            while Instant::now() < deadline {
+                found = snapshot_descendant_pids(pid);
+                if !found.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!found.is_empty(), "expected sleep grandchild under sh");
+            terminate_tree_parent_first(pid, Duration::from_millis(150)).expect("terminate");
+            let _ = child.wait();
+            for d in found {
+                let gone_deadline = Instant::now() + Duration::from_secs(2);
+                while pid_exists(d) && Instant::now() < gone_deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
     }
 
     #[test]

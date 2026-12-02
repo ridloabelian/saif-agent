@@ -25,6 +25,9 @@ const MIGRATABLE_FILES: &[&str] = &[
     "kanban.db",
 ];
 
+const SQLITE_DB_FILES: &[&str] = &["state.db", "kanban.db"];
+const SQLITE_SIDECAR_SUFFIXES: &[&str] = &["-wal", "-shm"];
+
 const MIGRATABLE_DIRS: &[&str] = &[
     "memories", "skills", "cron", "skins", "locales", "plugins", "scripts",
 ];
@@ -96,7 +99,17 @@ fn migrate_single_home(
     for fname in MIGRATABLE_FILES {
         let src = source_home.join(fname);
         let dst = target_home.join(fname);
+        let copied_before = report.copied_files.len();
         copy_if_missing(&src, &dst, dry_run, report)?;
+        let db_copied = report.copied_files.len() > copied_before;
+        if db_copied && SQLITE_DB_FILES.contains(fname) {
+            // Carry WAL/SHM sidecars so un-checkpointed SQLite pages are not lost.
+            for suffix in SQLITE_SIDECAR_SUFFIXES {
+                let side_src = source_home.join(format!("{fname}{suffix}"));
+                let side_dst = target_home.join(format!("{fname}{suffix}"));
+                copy_if_missing(&side_src, &side_dst, dry_run, report)?;
+            }
+        }
     }
 
     for dname in MIGRATABLE_DIRS {
@@ -149,4 +162,42 @@ fn copy_dir_non_destructive(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn sqlite_wal_and_shm_sidecars_follow_copied_db() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        fs::write(src.path().join("state.db"), b"db").unwrap();
+        fs::write(src.path().join("state.db-wal"), b"wal").unwrap();
+        fs::write(src.path().join("state.db-shm"), b"shm").unwrap();
+        fs::write(src.path().join("kanban.db"), b"kb").unwrap();
+        fs::write(src.path().join("kanban.db-wal"), b"kwal").unwrap();
+
+        let report = migrate_from_hermes(src.path(), dst.path(), false).unwrap();
+        assert!(dst.path().join("state.db-wal").is_file());
+        assert!(dst.path().join("state.db-shm").is_file());
+        assert!(dst.path().join("kanban.db-wal").is_file());
+        assert!(!dst.path().join("kanban.db-shm").exists());
+        assert_eq!(report.copied_files.len(), 5);
+        assert!(src.path().join("state.db-wal").is_file());
+    }
+
+    #[test]
+    fn sidecars_skipped_when_db_already_present() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        fs::write(src.path().join("state.db"), b"db").unwrap();
+        fs::write(src.path().join("state.db-wal"), b"wal").unwrap();
+        fs::write(dst.path().join("state.db"), b"existing").unwrap();
+
+        let report = migrate_from_hermes(src.path(), dst.path(), false).unwrap();
+        assert!(!dst.path().join("state.db-wal").exists());
+        assert!(report.copied_files.is_empty());
+    }
 }

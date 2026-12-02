@@ -334,7 +334,9 @@ impl KanbanStore {
             .conn
             .lock()
             .map_err(|e| PersistenceError::Unavailable(e.to_string()))?;
-        let tx = conn.transaction()?;
+        // IMMEDIATE takes the RESERVED lock up front so concurrent WAL claimers serialize on
+        // busy_timeout instead of failing the read->write upgrade with SQLITE_BUSY_SNAPSHOT.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let candidate_id: Option<String> = if let Some(who) = assignee {
             tx.query_row(
                 "SELECT id FROM tasks WHERE status = 'ready' AND assignee = ?1
@@ -446,13 +448,22 @@ impl KanbanStore {
         Ok(new_status)
     }
 
+    /// Clear the sticky failure block. Tasks whose parents are not all `completed` stay
+    /// `blocked` (only `consecutive_failures` is reset) so dependency ordering is preserved.
     pub fn unblock_task(&self, task_id: &str) -> Result<(), PersistenceError> {
         let conn = self
             .conn
             .lock()
             .map_err(|e| PersistenceError::Unavailable(e.to_string()))?;
         let changed = conn.execute(
-            "UPDATE tasks SET status = 'ready', consecutive_failures = 0 WHERE id = ?1",
+            "UPDATE tasks
+             SET consecutive_failures = 0,
+                 status = CASE WHEN EXISTS (
+                     SELECT 1 FROM task_links tl
+                     JOIN tasks p ON p.id = tl.parent_id
+                     WHERE tl.child_id = ?1 AND p.status <> 'completed'
+                 ) THEN 'blocked' ELSE 'ready' END
+             WHERE id = ?1",
             params![task_id],
         )?;
         if changed == 0 {
@@ -477,5 +488,75 @@ impl KanbanStore {
             params![task_id, author, body, now],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use tempfile::TempDir;
+
+    #[test]
+    fn unblock_keeps_dependency_block_until_parents_complete() {
+        let tmp = TempDir::new().unwrap();
+        let kb = KanbanStore::open(&tmp.path().join("kanban.db")).unwrap();
+        let parent = kb.create_task("parent", None, None, 0, &[]).unwrap();
+        let child = kb
+            .create_task("child", None, None, 0, std::slice::from_ref(&parent.id))
+            .unwrap();
+        kb.record_failure(&child.id, "boom", None, 1).unwrap();
+        assert_eq!(
+            kb.show_task(&child.id)
+                .unwrap()
+                .unwrap()
+                .consecutive_failures,
+            1
+        );
+
+        kb.unblock_task(&child.id).unwrap();
+        let after = kb.show_task(&child.id).unwrap().unwrap();
+        assert_eq!(after.status, TaskStatus::Blocked);
+        assert_eq!(after.consecutive_failures, 0);
+
+        kb.complete_task(&parent.id, "ok").unwrap();
+        kb.record_failure(&child.id, "boom", None, 1).unwrap();
+        kb.unblock_task(&child.id).unwrap();
+        let ready = kb.show_task(&child.id).unwrap().unwrap();
+        assert_eq!(ready.status, TaskStatus::Ready);
+        assert_eq!(ready.consecutive_failures, 0);
+
+        assert!(kb.unblock_task("task-missing").is_err());
+    }
+
+    #[test]
+    fn concurrent_claims_across_connections_never_double_claim() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("kanban.db");
+        let kb = KanbanStore::open(&path).unwrap();
+        for i in 0..12 {
+            kb.create_task(&format!("t{i}"), None, None, 0, &[])
+                .unwrap();
+        }
+        let handles: Vec<_> = (0..4)
+            .map(|w| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    let store = KanbanStore::open(&p).unwrap();
+                    let mut got = Vec::new();
+                    while let Some(t) = store.claim_next_ready_task(None, 1000 + w, None).unwrap() {
+                        got.push(t.id);
+                    }
+                    got
+                })
+            })
+            .collect();
+        let mut all = Vec::new();
+        for h in handles {
+            all.extend(h.join().unwrap());
+        }
+        let unique: HashSet<_> = all.iter().cloned().collect();
+        assert_eq!(all.len(), 12);
+        assert_eq!(unique.len(), 12);
     }
 }

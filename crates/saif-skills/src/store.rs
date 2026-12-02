@@ -121,9 +121,11 @@ impl SkillStore {
         validate_skill_name(name)?;
         validate_skill_description(description).map_err(SkillError::Validation)?;
         let content = format!(
-            "---\nname: {name}\ndescription: {description}\ncreated_by: agent\n{}---\n\n{body}\n",
+            "---\nname: {}\ndescription: {}\ncreated_by: agent\n{}---\n\n{body}\n",
+            yaml_quote(name),
+            yaml_quote(description.trim()),
             category
-                .map(|c| format!("category: {c}\n"))
+                .map(|c| format!("category: {}\n", yaml_quote(c)))
                 .unwrap_or_default()
         );
         if let Some(threat_msg) = first_threat_message(&content, ThreatScope::Strict) {
@@ -178,12 +180,39 @@ impl SkillStore {
 }
 
 fn validate_skill_name(name: &str) -> Result<(), SkillError> {
-    if name.trim().is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+    let invalid = name.trim().is_empty()
+        || name != name.trim()
+        || name == "."
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.contains(['/', '\\', '\n', '\r', '\0'])
+        || name.contains("..");
+    if invalid {
         return Err(SkillError::Validation(format!(
-            "invalid skill name: {name}"
+            "invalid skill name: {name:?}"
         )));
     }
     Ok(())
+}
+
+/// Render a YAML scalar safely (double-quoted with escapes) so user-provided names,
+/// descriptions, and categories can never inject extra frontmatter keys or break parsing.
+fn yaml_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn collect_skill_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -210,5 +239,67 @@ fn collect_skill_files(dir: &Path, out: &mut Vec<PathBuf>) {
             continue;
         }
         collect_skill_files(&path, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn rejects_dot_and_control_names() {
+        for bad in [
+            ".",
+            "..",
+            ".hidden",
+            "trailing.",
+            "a/b",
+            "a\\b",
+            "a\nb",
+            "a\rb",
+            "",
+            "  ",
+            " pad",
+            "a..b",
+        ] {
+            assert!(
+                validate_skill_name(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        for ok in ["git-sync", "my_skill", "v1.2-tool"] {
+            assert!(validate_skill_name(ok).is_ok(), "{ok:?} must be accepted");
+        }
+    }
+
+    #[test]
+    fn create_skill_quotes_yaml_scalars() {
+        let tmp = TempDir::new().unwrap();
+        let store = SkillStore::new(tmp.path().to_path_buf(), &[]);
+        let path = store
+            .create_skill(
+                "quoting",
+                "Handles key: value \"quotes\" safely.",
+                "Body text.",
+                Some("ops\ninjected: true"),
+            )
+            .unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        let (fm, body) = parse_frontmatter(&raw);
+        assert_eq!(fm.get("name").and_then(|v| v.as_str()), Some("quoting"));
+        assert_eq!(
+            fm.get("description").and_then(|v| v.as_str()),
+            Some("Handles key: value \"quotes\" safely.")
+        );
+        assert_eq!(
+            fm.get("category").and_then(|v| v.as_str()),
+            Some("ops\ninjected: true")
+        );
+        assert!(!fm.contains_key("injected"));
+        assert_eq!(body.trim(), "Body text.");
+
+        let doc = store.view_skill("quoting").unwrap();
+        assert_eq!(doc.metadata.created_by.as_deref(), Some("agent"));
     }
 }

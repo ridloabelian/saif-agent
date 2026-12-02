@@ -101,7 +101,7 @@ impl UpstreamLock {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let body = serde_json::to_string_pretty(self).map_err(|e| e.to_string())? + "\n";
-        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        let tmp = path.with_extension(format!("json.tmp.{}", crate::config::atomic_tmp_suffix()));
         let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
         f.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
@@ -146,11 +146,7 @@ impl UpstreamLock {
         let mut best_match: Option<(usize, &SubsystemRule)> = None;
         for rule in &self.subsystems {
             for pref in &rule.hermes_prefixes {
-                let matched = if pref.ends_with('/') {
-                    norm.starts_with(pref.as_str())
-                } else {
-                    norm == pref.as_str() || norm.starts_with(pref.as_str())
-                };
+                let matched = prefix_matches(pref.as_str(), norm);
                 if matched {
                     let score = pref.len();
                     if best_match.is_none_or(|(best_len, _)| score > best_len) {
@@ -301,6 +297,25 @@ impl UpstreamDeltaReport {
     }
 }
 
+/// Subsystem prefix matcher. Prefixes ending in a separator (`/`, `.`, `_`, `-`) match as plain
+/// prefixes; otherwise `norm` must equal `pref` or continue with a separator right after it, so
+/// `hermes_cli/config` matches `hermes_cli/config.py` / `hermes_cli/config_migrate.py` but not
+/// a sibling like `hermes_cli/configurator.py`.
+fn prefix_matches(pref: &str, norm: &str) -> bool {
+    if pref.is_empty() {
+        return false;
+    }
+    if pref.ends_with(['/', '.', '_', '-']) {
+        return norm.starts_with(pref);
+    }
+    if norm == pref {
+        return true;
+    }
+    norm.strip_prefix(pref)
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|c| matches!(c, '/' | '.' | '_' | '-'))
+}
+
 /// Parse `git diff --name-status` lines (`M\tpath`, `A\tpath`, `D\tpath`, `R100\told\tnew`).
 pub fn parse_git_name_status(raw: &str) -> Vec<ChangedFileEntry> {
     let mut out = Vec::new();
@@ -370,4 +385,86 @@ pub fn glob_matches(pattern: &str, path: &str) -> bool {
         return true;
     }
     path == pattern
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lock_with(prefixes: &[(&str, &[&str])]) -> UpstreamLock {
+        UpstreamLock {
+            schema_version: 1,
+            upstream_repo: String::new(),
+            tracked_branch: "main".into(),
+            synced_commit: String::new(),
+            synced_at: String::new(),
+            synced_subject: String::new(),
+            ignore_globs: Vec::new(),
+            runtime_specific_prefixes: Vec::new(),
+            subsystems: prefixes
+                .iter()
+                .map(|(id, prefs)| SubsystemRule {
+                    id: (*id).to_string(),
+                    description: String::new(),
+                    hermes_prefixes: prefs.iter().map(|p| (*p).to_string()).collect(),
+                    rust_targets: Vec::new(),
+                    conformance_suites: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    fn subsystem_of(lock: &UpstreamLock, path: &str) -> Option<String> {
+        match lock.classify_path(path, "M") {
+            FileClassification::PortRequired { subsystem_id, .. } => Some(subsystem_id),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn non_slash_prefix_requires_separator_boundary() {
+        let lock = lock_with(&[
+            ("config", &["hermes_cli/config"]),
+            ("redact", &["agent/redact_"]),
+            ("agent", &["agent/"]),
+        ]);
+        assert_eq!(
+            subsystem_of(&lock, "hermes_cli/config.py").as_deref(),
+            Some("config")
+        );
+        assert_eq!(
+            subsystem_of(&lock, "hermes_cli/config_migrate.py").as_deref(),
+            Some("config")
+        );
+        assert_eq!(
+            subsystem_of(&lock, "hermes_cli/config").as_deref(),
+            Some("config")
+        );
+        assert_eq!(subsystem_of(&lock, "hermes_cli/configurator.py"), None);
+        assert_eq!(
+            subsystem_of(&lock, "agent/redact_db_url.py").as_deref(),
+            Some("redact")
+        );
+        assert_eq!(
+            subsystem_of(&lock, "agent/runner.py").as_deref(),
+            Some("agent")
+        );
+    }
+
+    #[test]
+    fn save_uses_unique_tmp_and_roundtrips() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("UPSTREAM_LOCK.json");
+        let lock = lock_with(&[("a", &["a/"])]);
+        lock.save(&path).unwrap();
+        lock.save(&path).unwrap();
+        let loaded = UpstreamLock::load(&path).unwrap();
+        assert_eq!(loaded.subsystems.len(), 1);
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
 }

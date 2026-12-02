@@ -7,6 +7,7 @@ use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use thiserror::Error;
 
@@ -388,14 +389,24 @@ pub fn expand_env_placeholders(input: &str, secrets: Option<&SecretScope>) -> St
     env_placeholder_re()
         .replace_all(input, |caps: &regex::Captures| {
             let key = &caps[1];
-            if let Some(scope) = secrets {
-                if let Some(val) = scope.get_secret(key) {
-                    return val;
-                }
+            match secrets {
+                // `SecretScope::get_secret` already falls back to `std::env` for the default /
+                // non-multiplexed profile and fails closed for secondary multiplexed profiles,
+                // so never consult the process environment directly here.
+                Some(scope) => scope.get_secret(key).unwrap_or_default(),
+                None => env::var(key).unwrap_or_default(),
             }
-            env::var(key).unwrap_or_default()
         })
         .into_owned()
+}
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Unique `<pid>.<seq>` suffix for atomic temp files so concurrent async writers inside one
+/// process never collide on the same temp path.
+pub fn atomic_tmp_suffix() -> String {
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}.{seq}", std::process::id())
 }
 
 fn read_yaml_value(path: &Path) -> Result<Option<serde_yaml::Value>, ConfigError> {
@@ -668,7 +679,7 @@ pub fn atomic_yaml_write<T: Serialize>(path: &Path, value: &T) -> Result<(), Con
         path: path.display().to_string(),
         source,
     })?;
-    let tmp = path.with_extension(format!("yaml.tmp.{}", std::process::id()));
+    let tmp = path.with_extension(format!("yaml.tmp.{}", atomic_tmp_suffix()));
     let mut file = fs::File::create(&tmp).map_err(|source| ConfigError::Io {
         path: tmp.display().to_string(),
         source,
@@ -684,4 +695,75 @@ pub fn atomic_yaml_write<T: Serialize>(path: &Path, value: &T) -> Result<(), Con
         source,
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secondary_multiplexed_profile_never_reads_process_env() {
+        std::env::set_var("OPENAI_API_KEY", "sk-host-process-env-leak");
+        let secondary = SecretScope::empty(false, true);
+        assert_eq!(
+            expand_env_placeholders("${OPENAI_API_KEY}", Some(&secondary)),
+            ""
+        );
+        assert_eq!(
+            expand_env_placeholders("key=${OPENAI_API_KEY};", Some(&secondary)),
+            "key=;"
+        );
+
+        let mut own = BTreeMap::new();
+        own.insert("OPENAI_API_KEY".to_string(), "sk-profile-own".to_string());
+        let scoped = SecretScope::from_map(own, false, true);
+        assert_eq!(
+            expand_env_placeholders("${OPENAI_API_KEY}", Some(&scoped)),
+            "sk-profile-own"
+        );
+
+        let default_scope = SecretScope::empty(true, true);
+        assert_eq!(
+            expand_env_placeholders("${OPENAI_API_KEY}", Some(&default_scope)),
+            "sk-host-process-env-leak"
+        );
+        assert_eq!(
+            expand_env_placeholders("${OPENAI_API_KEY}", None),
+            "sk-host-process-env-leak"
+        );
+    }
+
+    #[test]
+    fn load_effective_config_expands_with_fail_closed_scope() {
+        std::env::set_var("SAIF_TEST_CFG_LEAK_KEY", "host-value");
+        let tmp = tempfile::TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("config.yaml"),
+            "base_url: \"${SAIF_TEST_CFG_LEAK_KEY}\"\n",
+        )
+        .unwrap();
+        let secondary = SecretScope::empty(false, true);
+        let val = load_effective_config(tmp.path(), Some(&secondary)).unwrap();
+        assert_eq!(val["base_url"].as_str(), Some(""));
+    }
+
+    #[test]
+    fn atomic_tmp_suffix_is_unique_and_writes_cleanly() {
+        let a = atomic_tmp_suffix();
+        let b = atomic_tmp_suffix();
+        assert_ne!(a, b);
+        assert!(a.starts_with(&format!("{}.", std::process::id())));
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.yaml");
+        atomic_yaml_write(&path, &SaifConfig::default()).unwrap();
+        atomic_yaml_write(&path, &SaifConfig::default()).unwrap();
+        assert!(path.is_file());
+        let leftovers = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
 }

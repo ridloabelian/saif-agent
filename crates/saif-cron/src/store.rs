@@ -1,12 +1,15 @@
-use crate::schedule::{compute_next_run, parse_schedule, CronSchedule};
-use chrono::Utc;
+use crate::schedule::{compute_grace_seconds, compute_next_run, parse_schedule, CronSchedule};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 use uuid::Uuid;
+
+static JOBS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn default_true() -> bool {
     true
@@ -120,9 +123,10 @@ impl CronStore {
         let payload = serde_json::to_string_pretty(&JobsFile {
             jobs: jobs.to_vec(),
         })?;
+        let seq = JOBS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .cron_dir
-            .join(format!(".jobs.tmp.{}", std::process::id()));
+            .join(format!(".jobs.tmp.{}.{seq}", std::process::id()));
         fs::write(&tmp, payload)?;
         fs::rename(tmp, &self.jobs_file)?;
         Ok(())
@@ -130,22 +134,40 @@ impl CronStore {
 
     /// Reject inline command strings passed as `script` (must be a file inside `<home>/scripts/`).
     pub fn validate_script_path(home_dir: &Path, script: &str) -> Result<PathBuf, CronError> {
-        let candidate = Path::new(script);
-        if script.contains('\n')
-            || script.contains(';')
-            || script.contains("&&")
-            || !candidate.is_relative() && !candidate.starts_with(home_dir.join("scripts"))
-        {
-            return Err(CronError::InvalidJob(
+        let invalid = || {
+            CronError::InvalidJob(
                 "cron script must be a file path under $SAIF_HOME/scripts/, not a shell command"
                     .to_string(),
-            ));
+            )
+        };
+        const FORBIDDEN: &[char] = &['\0', '\n', '\r', ';', '&', '|', '`', '$', '<', '>'];
+        if script.trim().is_empty() || script.contains(FORBIDDEN) {
+            return Err(invalid());
         }
+        let candidate = Path::new(script);
+        if candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(invalid());
+        }
+        let scripts_root = home_dir.join("scripts");
         let resolved = if candidate.is_relative() {
-            home_dir.join("scripts").join(candidate)
+            scripts_root.join(candidate)
         } else {
             candidate.to_path_buf()
         };
+        if !resolved.starts_with(&scripts_root) || resolved == scripts_root {
+            return Err(invalid());
+        }
+        // Defend against symlinked escapes when the script (and the scripts root) already exist.
+        if let (Ok(real_root), Ok(real_script)) =
+            (scripts_root.canonicalize(), resolved.canonicalize())
+        {
+            if !real_script.starts_with(&real_root) {
+                return Err(invalid());
+            }
+        }
         Ok(resolved)
     }
 
@@ -225,6 +247,13 @@ impl CronStore {
         };
         job.pending_slot = Some(due_slot.clone());
         job.last_run_at = Some(now.to_rfc3339());
+        // Catch-up policy: if the due slot is older than the grace window (e.g. after downtime),
+        // recompute from `now` so stale missed occurrences are skipped rather than replayed.
+        let grace = compute_grace_seconds(&job.schedule, now);
+        let stale = DateTime::parse_from_rfc3339(&due_slot)
+            .map(|dt| dt.with_timezone(&Utc) + Duration::seconds(grace) < now)
+            .unwrap_or(false);
+        let prev_slot: Option<&str> = if stale { None } else { Some(&due_slot) };
         if let Some(rem) = job.repeat_remaining {
             if rem <= 1 {
                 job.repeat_remaining = Some(0);
@@ -232,10 +261,10 @@ impl CronStore {
                 job.next_run_at = None;
             } else {
                 job.repeat_remaining = Some(rem - 1);
-                job.next_run_at = compute_next_run(&job.schedule, now, Some(&due_slot));
+                job.next_run_at = compute_next_run(&job.schedule, now, prev_slot);
             }
         } else {
-            job.next_run_at = compute_next_run(&job.schedule, now, Some(&due_slot));
+            job.next_run_at = compute_next_run(&job.schedule, now, prev_slot);
         }
         if matches!(job.schedule, CronSchedule::Once { .. }) {
             job.enabled = false;
@@ -260,5 +289,123 @@ impl CronStore {
             self.save_jobs(&jobs)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn validate_script_path_rejects_traversal_and_metacharacters() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let ok = CronStore::validate_script_path(home, "backup.sh").unwrap();
+        assert_eq!(ok, home.join("scripts").join("backup.sh"));
+        let nested = CronStore::validate_script_path(home, "nightly/run.py").unwrap();
+        assert_eq!(nested, home.join("scripts/nightly/run.py"));
+        let abs = home.join("scripts").join("abs.sh");
+        assert_eq!(
+            CronStore::validate_script_path(home, abs.to_str().unwrap()).unwrap(),
+            abs
+        );
+
+        for bad in [
+            "../escape.sh",
+            "nightly/../../etc/passwd",
+            "a.sh; rm -rf /",
+            "a.sh && b",
+            "a.sh & b",
+            "a.sh | nc",
+            "a`id`.sh",
+            "$(id).sh",
+            "a.sh > out",
+            "a.sh < in",
+            "a.sh\nb",
+            "a.sh\rb",
+            "a\0.sh",
+            "/etc/passwd",
+            "",
+        ] {
+            assert!(
+                CronStore::validate_script_path(home, bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_script_path_rejects_symlink_escape() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        fs::create_dir_all(home.join("scripts")).unwrap();
+        fs::write(home.join("outside.sh"), "echo hi").unwrap();
+        std::os::unix::fs::symlink(home.join("outside.sh"), home.join("scripts/link.sh")).unwrap();
+        assert!(CronStore::validate_script_path(home, "link.sh").is_err());
+    }
+
+    #[test]
+    fn concurrent_saves_use_unique_tmp_files() {
+        let tmp = TempDir::new().unwrap();
+        let store = CronStore::new(tmp.path().join("cron"));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let s = store.clone();
+                std::thread::spawn(move || s.save_jobs(&[]))
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        assert!(store.load_jobs().unwrap().is_empty());
+        let leftovers = fs::read_dir(store.cron_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn advance_skips_stale_missed_slots_after_downtime() {
+        let tmp = TempDir::new().unwrap();
+        let store = CronStore::new(tmp.path().join("cron"));
+        let mut job = store
+            .create_job("hourly", "every 60m", "ping", None, None)
+            .unwrap();
+        // Simulate a 10h outage: the due slot is far older than the grace window.
+        let stale_slot = (Utc::now() - Duration::hours(10)).to_rfc3339();
+        job.next_run_at = Some(stale_slot.clone());
+        store.save_jobs(std::slice::from_ref(&job)).unwrap();
+
+        let advanced = store.advance_before_dispatch(&job.id).unwrap().unwrap();
+        assert_eq!(advanced.pending_slot.as_deref(), Some(stale_slot.as_str()));
+        let next = DateTime::parse_from_rfc3339(advanced.next_run_at.as_deref().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(
+            next > Utc::now(),
+            "next_run_at must be in the future, got {next}"
+        );
+    }
+
+    #[test]
+    fn advance_keeps_cadence_for_fresh_slots() {
+        let tmp = TempDir::new().unwrap();
+        let store = CronStore::new(tmp.path().join("cron"));
+        let mut job = store
+            .create_job("hourly", "every 60m", "ping", None, None)
+            .unwrap();
+        let slot_dt = Utc::now() - Duration::seconds(30);
+        job.next_run_at = Some(slot_dt.to_rfc3339());
+        store.save_jobs(std::slice::from_ref(&job)).unwrap();
+
+        let advanced = store.advance_before_dispatch(&job.id).unwrap().unwrap();
+        let next = DateTime::parse_from_rfc3339(advanced.next_run_at.as_deref().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!((next - slot_dt).num_seconds(), 3600);
     }
 }

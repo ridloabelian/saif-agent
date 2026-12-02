@@ -204,10 +204,25 @@ fn cron_field_re() -> &'static Regex {
 }
 
 fn map_standard_dow_token(dow: &str) -> String {
+    // Comma-separated list items are mapped independently; within each item, only the range /
+    // value part (before `/`) is translated to names so step denominators stay numeric
+    // (`*/2`, `1-5/2` -> `MON-FRI/2`).
+    dow.split(',')
+        .map(|item| match item.split_once('/') {
+            Some((base, step)) => format!("{}/{step}", map_dow_names(base)),
+            None => map_dow_names(item),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn map_dow_names(dow: &str) -> String {
     let mut out = String::with_capacity(dow.len() * 2);
     let mut chars = dow.chars().peekable();
+    let mut prev_digit = false;
     while let Some(ch) = chars.next() {
-        if ch.is_ascii_digit() && !chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+        let next_is_digit = chars.peek().is_some_and(|c| c.is_ascii_digit());
+        if ch.is_ascii_digit() && !prev_digit && !next_is_digit {
             let name = match ch {
                 '0' | '7' => "SUN",
                 '1' => "MON",
@@ -218,6 +233,7 @@ fn map_standard_dow_token(dow: &str) -> String {
                 '6' => "SAT",
                 _ => {
                     out.push(ch);
+                    prev_digit = true;
                     continue;
                 }
             };
@@ -225,6 +241,7 @@ fn map_standard_dow_token(dow: &str) -> String {
         } else {
             out.push(ch);
         }
+        prev_digit = ch.is_ascii_digit();
     }
     out
 }
@@ -383,5 +400,35 @@ pub fn compute_next_run(
             let parsed = parse_5field_cron(expr).ok()?;
             parsed.after(&base).next().map(|dt| dt.to_rfc3339())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dow_step_denominators_stay_numeric() {
+        assert_eq!(map_standard_dow_token("*/2"), "*/2");
+        assert_eq!(map_standard_dow_token("1-5/2"), "MON-FRI/2");
+        assert_eq!(map_standard_dow_token("0,6"), "SUN,SAT");
+        assert_eq!(map_standard_dow_token("1-5"), "MON-FRI");
+        assert_eq!(map_standard_dow_token("MON"), "MON");
+        assert_eq!(map_standard_dow_token("*"), "*");
+        assert!(parse_5field_cron("0 9 * * */2").is_ok());
+        assert!(parse_5field_cron("0 9 * * 1-5/2").is_ok());
+        assert!(parse_5field_cron("*/15 * * * 1-5").is_ok());
+    }
+
+    #[test]
+    fn dow_step_schedule_fires_on_expected_days() {
+        let sched = parse_5field_cron("0 9 * * 1-5/2").unwrap();
+        let start = Utc.with_ymd_and_hms(2026, 11, 30, 0, 0, 0).unwrap(); // Monday
+        let days: Vec<String> = sched
+            .after(&start)
+            .take(3)
+            .map(|dt| dt.format("%a").to_string())
+            .collect();
+        assert_eq!(days, vec!["Mon", "Wed", "Fri"]);
     }
 }

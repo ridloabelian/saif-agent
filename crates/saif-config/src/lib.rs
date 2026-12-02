@@ -8,7 +8,7 @@ pub mod skin;
 pub mod upstream;
 
 pub use config::{
-    atomic_yaml_write, expand_env_placeholders, load_cli_config, load_config,
+    atomic_tmp_suffix, atomic_yaml_write, expand_env_placeholders, load_cli_config, load_config,
     load_effective_config, load_effective_saif_config, normalize_hermes_yaml_compat, AgentSection,
     AuxiliarySection, AuxiliaryTaskConfig, CompressionSection, CronSection, CustomProviderEntry,
     DatabaseSection, DelegationSection, DisplaySection, GatewaySection, McpServerEntry,

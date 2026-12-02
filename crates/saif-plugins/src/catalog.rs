@@ -44,19 +44,42 @@ pub struct RemovedCatalog {
 /// (`plugins/AGENTS.md` `removed.yaml` kill-list rule).
 pub fn canonical_repo_slug(url: &str) -> String {
     let mut s = url.trim().to_ascii_lowercase();
+    let mut had_scheme = false;
     if let Some(rest) = s.strip_prefix("git@") {
         s = rest.replacen(':', "/", 1);
-    } else if let Some(rest) = s.strip_prefix("ssh://") {
-        s = rest.trim_start_matches("git@").to_string();
-    } else if let Some(rest) = s.strip_prefix("https://") {
+    } else if let Some(rest) = s
+        .strip_prefix("ssh://")
+        .or_else(|| s.strip_prefix("https://"))
+        .or_else(|| s.strip_prefix("http://"))
+        .or_else(|| s.strip_prefix("git://"))
+    {
         s = rest.to_string();
-    } else if let Some(rest) = s.strip_prefix("http://") {
-        s = rest.to_string();
+        had_scheme = true;
+    }
+    if had_scheme {
+        // Strip optional `userinfo@` (tokens, `git@`, `user:pass@`) from the authority only.
+        let authority_end = s.find('/').unwrap_or(s.len());
+        if let Some(at) = s[..authority_end].rfind('@') {
+            s = s[at + 1..].to_string();
+        }
+        // `ssh://git@host:22/owner/repo` or scp-like `host:owner/repo` after scheme removal.
+        let authority_end = s.find('/').unwrap_or(s.len());
+        if let Some(colon) = s[..authority_end].find(':') {
+            let port_or_path = &s[colon + 1..authority_end];
+            if port_or_path.chars().all(|c| c.is_ascii_digit()) {
+                s = format!("{}{}", &s[..colon], &s[authority_end..]);
+            } else {
+                s = s.replacen(':', "/", 1);
+            }
+        }
     }
     if let Some(rest) = s.strip_prefix("www.") {
         s = rest.to_string();
     }
-    s.trim_end_matches(".git").trim_end_matches('/').to_string()
+    s.trim_end_matches('/')
+        .trim_end_matches(".git")
+        .trim_end_matches('/')
+        .to_string()
 }
 
 /// Enforce Hermes's mandatory 40-hex SHA commit pin and `removed.yaml` kill list.
@@ -82,4 +105,51 @@ pub fn validate_catalog_entry(
         return Err(PluginError::RemovedFromCatalog(slug));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_slug_strips_userinfo_port_and_trailing_git_slash() {
+        let want = "github.com/org/repo";
+        for url in [
+            "https://github.com/org/repo",
+            "https://github.com/org/repo.git",
+            "https://github.com/org/repo.git/",
+            "https://tok@github.com/org/repo.git/",
+            "https://user:pass@github.com/org/repo",
+            "HTTP://www.GitHub.com/Org/Repo/",
+            "ssh://git@github.com/org/repo.git",
+            "ssh://git@github.com:22/org/repo.git",
+            "git@github.com:org/repo.git",
+            "git://github.com/org/repo",
+        ] {
+            assert_eq!(canonical_repo_slug(url), want, "for {url}");
+        }
+        // `@` in the path is not userinfo.
+        assert_eq!(
+            canonical_repo_slug("https://gitlab.com/org/@scoped/repo"),
+            "gitlab.com/org/@scoped/repo"
+        );
+    }
+
+    #[test]
+    fn removed_list_matches_tokenized_url() {
+        let removed = RemovedCatalog {
+            repos: vec!["github.com/org/repo".into()],
+        };
+        let entry = CatalogEntry {
+            name: "x".into(),
+            repo: "https://tok@github.com/org/repo.git/".into(),
+            commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            description: String::new(),
+            docs_url: None,
+        };
+        assert!(matches!(
+            validate_catalog_entry(&entry, &removed, false),
+            Err(PluginError::RemovedFromCatalog(_))
+        ));
+    }
 }

@@ -184,7 +184,7 @@ impl SecretScope {
             lines.push(format!("{key}={value}"));
         }
         let body = lines.join("\n") + "\n";
-        let tmp = home_dir.join(format!(".env.tmp.{}", std::process::id()));
+        let tmp = home_dir.join(format!(".env.tmp.{}", crate::config::atomic_tmp_suffix()));
         fs::write(&tmp, body)?;
         #[cfg(unix)]
         {

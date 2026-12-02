@@ -23,22 +23,57 @@ fn now_epoch_secs() -> f64 {
 }
 
 /// Sanitize arbitrary user search queries into safe FTS5 MATCH expressions.
+///
+/// Bare boolean operators (`AND`/`OR`/`NOT`) are only passed through when they sit between two
+/// ordinary terms; at the very start/end of the query or next to another operator they are
+/// quoted as literal terms so inputs like `not`, `foo and`, or `AND OR` never trigger
+/// `fts5: syntax error`.
 pub fn sanitize_fts5_query(raw_query: &str) -> String {
     let bounded: String = raw_query.chars().take(MAX_FTS5_QUERY_CHARS).collect();
-    let tokens: Vec<String> = bounded
+    let raw_tokens: Vec<&str> = bounded
         .split_whitespace()
         .filter(|tok| !tok.is_empty())
-        .map(|tok| {
-            let upper = tok.to_ascii_uppercase();
-            if FTS_OPERATORS.contains(&upper.as_str()) {
-                upper
-            } else {
-                let escaped = tok.replace('"', "\"\"");
-                format!("\"{escaped}\"")
-            }
-        })
         .collect();
-    tokens.join(" ")
+    let is_op = |tok: &str| FTS_OPERATORS.contains(&tok.to_ascii_uppercase().as_str());
+    let quote = |tok: &str| format!("\"{}\"", tok.replace('"', "\"\""));
+
+    let n = raw_tokens.len();
+    let mut out: Vec<String> = Vec::with_capacity(n);
+    for (i, tok) in raw_tokens.iter().enumerate() {
+        if is_op(tok) {
+            let prev_is_term = i > 0 && !is_op(raw_tokens[i - 1]);
+            let next_is_term = raw_tokens.get(i + 1).is_some_and(|next| !is_op(next));
+            if prev_is_term && next_is_term {
+                out.push(tok.to_ascii_uppercase());
+                continue;
+            }
+        }
+        out.push(quote(tok));
+    }
+    out.join(" ")
+}
+
+/// Literal phrase expression for the trigram fallback index (`"` escaped as `""`).
+fn trigram_phrase_query(raw_query: &str) -> String {
+    let bounded: String = raw_query
+        .trim()
+        .chars()
+        .take(MAX_FTS5_QUERY_CHARS)
+        .collect();
+    format!("\"{}\"", bounded.replace('"', "\"\""))
+}
+
+fn map_search_hit(r: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
+    Ok(SearchHit {
+        message_id: r.get(0)?,
+        session_id: r.get(1)?,
+        role: r.get(2)?,
+        snippet: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        timestamp: r.get(4)?,
+        tool_name: r.get(5)?,
+        source: r.get(6)?,
+        model: r.get(7)?,
+    })
 }
 
 #[derive(Clone)]
@@ -407,21 +442,34 @@ impl PersistenceStore for SqliteStore {
              ORDER BY rank
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![match_expr, limit as i64], |r| {
-            Ok(SearchHit {
-                message_id: r.get(0)?,
-                session_id: r.get(1)?,
-                role: r.get(2)?,
-                snippet: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                timestamp: r.get(4)?,
-                tool_name: r.get(5)?,
-                source: r.get(6)?,
-                model: r.get(7)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![match_expr, limit as i64], map_search_hit)?;
         let mut hits = Vec::new();
         for item in rows {
             hits.push(item?);
+        }
+        drop(stmt);
+
+        // CJK / substring fallback: the trigram index matches partial words the unicode61
+        // tokenizer misses. Only meaningful for queries with at least one trigram.
+        if hits.is_empty() && query.trim().chars().count() >= 3 {
+            let trigram_expr = trigram_phrase_query(query);
+            let mut tstmt = conn.prepare(
+                "SELECT m.id, m.session_id, m.role,
+                        snippet(messages_fts_trigram, 0, '[', ']', '...', 18) AS snip,
+                        m.timestamp, m.tool_name, s.source, s.model
+                 FROM messages_fts_trigram
+                 JOIN messages m ON m.id = messages_fts_trigram.rowid
+                 JOIN sessions s ON s.id = m.session_id
+                 WHERE messages_fts_trigram MATCH ?1
+                   AND (m.active = 1 OR m.compacted = 1)
+                   AND COALESCE(m.display_kind, '') <> 'hidden'
+                 ORDER BY rank
+                 LIMIT ?2",
+            )?;
+            let trows = tstmt.query_map(params![trigram_expr, limit as i64], map_search_hit)?;
+            for item in trows {
+                hits.push(item?);
+            }
         }
         Ok(hits)
     }
@@ -523,5 +571,110 @@ impl PersistenceStore for SqliteStore {
         )?;
         tx.commit()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    /// Minimal executor: `SqliteStore` futures complete synchronously behind a mutex.
+    fn block_on<F: Future>(fut: F) -> F::Output {
+        let mut fut = pin!(fut);
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                return out;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn boolean_operators_are_quoted_at_edges_and_adjacency() {
+        assert_eq!(sanitize_fts5_query("not"), "\"not\"");
+        assert_eq!(sanitize_fts5_query("foo and"), "\"foo\" \"and\"");
+        assert_eq!(sanitize_fts5_query("AND OR"), "\"AND\" \"OR\"");
+        assert_eq!(sanitize_fts5_query("OR foo"), "\"OR\" \"foo\"");
+        assert_eq!(sanitize_fts5_query("foo and bar"), "\"foo\" AND \"bar\"");
+        assert_eq!(
+            sanitize_fts5_query("a AND OR b"),
+            "\"a\" \"AND\" \"OR\" \"b\""
+        );
+        assert_eq!(
+            sanitize_fts5_query("a or b not c"),
+            "\"a\" OR \"b\" NOT \"c\""
+        );
+        assert_eq!(sanitize_fts5_query("say \"hi\""), "\"say\" \"\"\"hi\"\"\"");
+        assert_eq!(sanitize_fts5_query("   "), "");
+    }
+
+    async fn seed(db: &SqliteStore) -> String {
+        let sid = db
+            .create_session("s1", "cli", Some("m"), Some("sys"), None, None)
+            .await
+            .unwrap();
+        for content in [
+            "How do we configure Rust workspace caching in CI?",
+            "Deploying the 数据库迁移 pipeline tonight",
+        ] {
+            db.append_message(
+                &sid,
+                "user",
+                Some(content),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        sid
+    }
+
+    #[test]
+    fn edge_operator_queries_never_raise_fts5_syntax_errors() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = SqliteStore::open(&tmp.path().join("state.db")).unwrap();
+        block_on(seed(&db));
+        for q in [
+            "not",
+            "foo and",
+            "AND OR",
+            "OR",
+            "a AND OR b",
+            "NOT NOT",
+            "\"",
+        ] {
+            let res = block_on(db.search_messages(q, 10));
+            assert!(res.is_ok(), "query {q:?} failed: {:?}", res.err());
+        }
+        let hits = block_on(db.search_messages("workspace AND caching", 10)).unwrap();
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn trigram_fallback_finds_substrings_when_unicode61_misses() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = SqliteStore::open(&tmp.path().join("state.db")).unwrap();
+        block_on(seed(&db));
+        // Partial word: unicode61 tokenizer requires whole tokens.
+        let hits = block_on(db.search_messages("orkspac", 10)).unwrap();
+        assert_eq!(hits.len(), 1);
+        // CJK substring inside a longer run of ideographs.
+        let hits = block_on(db.search_messages("库迁移", 10)).unwrap();
+        assert_eq!(hits.len(), 1);
+        // Embedded quotes are escaped safely.
+        let hits = block_on(db.search_messages("orks\"pac", 10)).unwrap();
+        assert!(hits.is_empty());
+        // Too short for a trigram: no fallback, no error.
+        let hits = block_on(db.search_messages("rk", 10)).unwrap();
+        assert!(hits.is_empty());
     }
 }
