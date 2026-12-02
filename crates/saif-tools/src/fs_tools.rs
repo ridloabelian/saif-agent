@@ -120,6 +120,9 @@ pub fn handle_patch(args: &Value, ctx: &ToolContext) -> Result<String, ToolError
         let ops = parse_v4a_patch(patch_text).map_err(ToolError::Execution)?;
         for op in &ops {
             check_protected_write(&resolve_path(&op.file_path, &ctx.cwd), ctx)?;
+            if let Some(dest) = op.new_path.as_deref() {
+                check_protected_write(&resolve_path(dest, &ctx.cwd), ctx)?;
+            }
         }
         let applied = apply_v4a_operations(&ops, &ctx.cwd).map_err(ToolError::Execution)?;
         return Ok(json!({
@@ -232,4 +235,55 @@ pub fn handle_search_files(args: &Value, ctx: &ToolContext) -> Result<String, To
         "matches": matches
     })
     .to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::test_ctx;
+    use saif_config::SaifConfig;
+    use tempfile::TempDir;
+
+    #[test]
+    fn v4a_move_blocks_protected_destination_for_delegated_child() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = test_ctx(tmp.path(), true, SaifConfig::default());
+        fs::write(ctx.cwd.join("src.txt"), "payload").unwrap();
+        let env_file = ctx.profile.home_dir.join(".env");
+        fs::write(&env_file, "SECRET=1\n").unwrap();
+
+        let patch = format!(
+            "*** Begin Patch\n*** Move File: src.txt -> {}\n*** End Patch",
+            env_file.display()
+        );
+        let err = handle_patch(&json!({ "mode": "patch", "patch": patch }), &ctx).unwrap_err();
+        assert!(err.to_string().contains("Write guard blocked"), "{err}");
+        assert_eq!(fs::read_to_string(&env_file).unwrap(), "SECRET=1\n");
+        assert!(ctx.cwd.join("src.txt").exists());
+    }
+
+    #[test]
+    fn v4a_move_blocks_protected_source_for_delegated_child() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = test_ctx(tmp.path(), true, SaifConfig::default());
+        let cfg_file = ctx.profile.home_dir.join("config.yaml");
+        fs::write(&cfg_file, "model: x\n").unwrap();
+        let patch = format!(
+            "*** Begin Patch\n*** Move File: {} -> moved.yaml\n*** End Patch",
+            cfg_file.display()
+        );
+        assert!(handle_patch(&json!({ "mode": "patch", "patch": patch }), &ctx).is_err());
+        assert!(cfg_file.exists());
+    }
+
+    #[test]
+    fn v4a_move_between_ordinary_files_still_works() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = test_ctx(tmp.path(), true, SaifConfig::default());
+        fs::write(ctx.cwd.join("a.txt"), "hello").unwrap();
+        let patch = "*** Begin Patch\n*** Move File: a.txt -> b.txt\n*** End Patch";
+        handle_patch(&json!({ "mode": "patch", "patch": patch }), &ctx).unwrap();
+        assert!(ctx.cwd.join("b.txt").exists());
+        assert!(!ctx.cwd.join("a.txt").exists());
+    }
 }

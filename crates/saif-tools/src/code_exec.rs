@@ -282,8 +282,10 @@ pub async fn handle_execute_code(
     let _ = fs::remove_dir_all(&tmp_dir);
 
     let out = out.map_err(|e| ToolError::Execution(format!("python3 execution failed: {e}")))?;
-    let stdout_raw = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr_raw = String::from_utf8_lossy(&out.stderr).into_owned();
+    // Mask secrets BEFORE any byte cap: truncating first can slice a token in half so the
+    // redaction regexes no longer recognise (and therefore leak) the remaining prefix.
+    let stdout_raw = saif_config::redact_sensitive_text(&String::from_utf8_lossy(&out.stdout));
+    let stderr_raw = saif_config::redact_sensitive_text(&String::from_utf8_lossy(&out.stderr));
     let stderr = if stderr_raw.len() > MAX_STDERR_BYTES {
         let end = floor_char_boundary_up_to(&stderr_raw, MAX_STDERR_BYTES);
         format!("{}...", &stderr_raw[..end])
@@ -302,7 +304,74 @@ pub async fn handle_execute_code(
     .to_string())
 }
 
-pub async fn handle_computer_use(args: &Value, _ctx: &ToolContext) -> Result<String, ToolError> {
+/// Screen-capture CLIs probed in order (`scrot`/ImageMagick `import` on X11, `screencapture` on macOS).
+const SCREENSHOT_TOOLS: &[&str] = &["scrot", "import", "screencapture"];
+
+fn screenshot_tool_args(tool: &str, out: &Path) -> Vec<String> {
+    let out = out.display().to_string();
+    match tool {
+        "import" => vec!["-window".into(), "root".into(), out],
+        "screencapture" => vec!["-x".into(), out],
+        _ => vec![out],
+    }
+}
+
+fn find_screenshot_tool() -> Option<(String, std::path::PathBuf)> {
+    SCREENSHOT_TOOLS.iter().find_map(|name| {
+        saif_platform::ExecutableResolver::which(name).map(|bin| ((*name).to_string(), bin))
+    })
+}
+
+async fn run_screenshot_tool(tool: &str, bin: &Path, out_path: &Path) -> Result<String, ToolError> {
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| ToolError::Execution(e.to_string()))?;
+    }
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        Command::new(bin)
+            .args(screenshot_tool_args(tool, out_path))
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| ToolError::Execution(format!("{tool} screenshot timed out")))?
+    .map_err(|e| ToolError::Execution(format!("{tool} spawn failed: {e}")))?;
+    let bytes = fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+    let ok = output.status.success() && bytes > 0;
+    Ok(json!({
+        "success": ok,
+        "action": "screenshot",
+        "tool": tool,
+        "path": out_path.display().to_string(),
+        "bytes": bytes,
+        "stderr": String::from_utf8_lossy(&output.stderr),
+    })
+    .to_string())
+}
+
+async fn handle_screenshot(ctx: &ToolContext) -> Result<String, ToolError> {
+    let Some((tool, bin)) = find_screenshot_tool() else {
+        return Ok(json!({
+            "success": false,
+            "action": "screenshot",
+            "error": "install scrot or imagemagick import (Linux) or use macOS screencapture for screen capture"
+        })
+        .to_string());
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default();
+    let out_path = ctx
+        .profile
+        .home_dir
+        .join("cache")
+        .join("screenshots")
+        .join(format!("shot-{ts}.png"));
+    run_screenshot_tool(&tool, &bin, &out_path).await
+}
+
+pub async fn handle_computer_use(args: &Value, ctx: &ToolContext) -> Result<String, ToolError> {
     let action = args
         .get("action")
         .and_then(|v| v.as_str())
@@ -326,8 +395,9 @@ pub async fn handle_computer_use(args: &Value, _ctx: &ToolContext) -> Result<Str
         .get("dry_run")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let has_display =
-        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let has_display = cfg!(target_os = "macos")
+        || std::env::var_os("DISPLAY").is_some()
+        || std::env::var_os("WAYLAND_DISPLAY").is_some();
 
     if dry_run || !has_display {
         return Ok(json!({
@@ -341,6 +411,10 @@ pub async fn handle_computer_use(args: &Value, _ctx: &ToolContext) -> Result<Str
             "text": args.get("text").cloned().unwrap_or(json!(null)),
         })
         .to_string());
+    }
+
+    if action == "screenshot" {
+        return handle_screenshot(ctx).await;
     }
 
     let xdotool = saif_platform::ExecutableResolver::which("xdotool");
@@ -380,14 +454,6 @@ pub async fn handle_computer_use(args: &Value, _ctx: &ToolContext) -> Result<Str
         "cursor_position" => {
             cmd.args(["getmouselocation"]);
         }
-        "screenshot" => {
-            return Ok(json!({
-                "success": false,
-                "action": "screenshot",
-                "error": "install scrot or imagemagick import for screen capture"
-            })
-            .to_string());
-        }
         _ => {}
     }
 
@@ -402,4 +468,90 @@ pub async fn handle_computer_use(args: &Value, _ctx: &ToolContext) -> Result<Str
         "stderr": String::from_utf8_lossy(&out.stderr),
     })
     .to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::test_ctx;
+    use saif_config::SaifConfig;
+    use tempfile::TempDir;
+
+    #[test]
+    fn screenshot_tool_args_match_each_cli() {
+        let out = Path::new("/tmp/x.png");
+        assert_eq!(screenshot_tool_args("scrot", out), ["/tmp/x.png"]);
+        assert_eq!(
+            screenshot_tool_args("import", out),
+            ["-window", "root", "/tmp/x.png"]
+        );
+        assert_eq!(
+            screenshot_tool_args("screencapture", out),
+            ["-x", "/tmp/x.png"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn screenshot_runs_discovered_tool_and_writes_under_profile_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let ctx = test_ctx(tmp.path(), false, SaifConfig::default());
+        let fake = tmp.path().join("scrot");
+        fs::write(&fake, "#!/bin/sh\nprintf 'PNGDATA' > \"$1\"\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out_path = ctx
+            .profile
+            .home_dir
+            .join("cache")
+            .join("screenshots")
+            .join("shot-test.png");
+        let res: Value = serde_json::from_str(
+            &run_screenshot_tool("scrot", &fake, &out_path)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res["success"], true, "{res}");
+        assert_eq!(res["bytes"], 7);
+        assert_eq!(fs::read_to_string(&out_path).unwrap(), "PNGDATA");
+    }
+
+    #[tokio::test]
+    async fn computer_use_dry_run_skips_capture_and_validates_actions() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = test_ctx(tmp.path(), false, SaifConfig::default());
+        let res = handle_computer_use(&json!({ "action": "screenshot", "dry_run": true }), &ctx)
+            .await
+            .unwrap();
+        assert!(res.contains("\"dry_run\":true"), "{res}");
+        assert!(
+            handle_computer_use(&json!({ "action": "format_disk" }), &ctx)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_code_redacts_secrets_before_truncating_stdout() {
+        if saif_platform::ExecutableResolver::which("python3").is_none() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let ctx = test_ctx(tmp.path(), false, SaifConfig::default());
+        let reg = ToolRegistry::new();
+        // The secret straddles the 40% head cut (20_000 bytes) so a cut-then-redact order would
+        // leave a recognizable half-token behind.
+        let code = "import sys\nsys.stdout.write('a'*19990 + 'sk-' + 'Z'*40 + ' ' + 'b'*60000)";
+        let out = handle_execute_code(&json!({ "code": code }), &ctx, &reg)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let stdout = v["stdout"].as_str().unwrap();
+        assert!(stdout.contains("[REDACTED_"), "redaction marker missing");
+        assert!(!stdout.contains("sk-ZZ"), "secret prefix leaked");
+        assert!(!stdout.contains("ZZZZZZZZ"), "secret body leaked");
+        assert_eq!(v["metadata"]["stdout_truncated"], true);
+    }
 }

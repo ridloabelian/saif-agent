@@ -137,6 +137,17 @@ impl CredentialPool {
     }
 
     pub fn select(&mut self, provider: &str, now_epoch: u64) -> Option<PooledCredential> {
+        self.select_excluding(provider, now_epoch, &[])
+    }
+
+    /// Select the next eligible credential, skipping any row whose id appears in `exclude`.
+    /// `Dead` rows and rows still inside their exhaustion cooldown are never selected.
+    pub fn select_excluding(
+        &mut self,
+        provider: &str,
+        now_epoch: u64,
+        exclude: &[String],
+    ) -> Option<PooledCredential> {
         let entries = self.doc.providers.get_mut(provider)?;
         for entry in entries.iter_mut() {
             if entry.status == CredStatus::Exhausted {
@@ -153,7 +164,9 @@ impl CredentialPool {
         let eligible_indices: Vec<usize> = entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.status == CredStatus::Ok)
+            .filter(|(_, e)| {
+                e.status == CredStatus::Ok && !exclude.iter().any(|skip| skip == &e.id)
+            })
             .map(|(i, _)| i)
             .collect();
         if eligible_indices.is_empty() {
@@ -259,4 +272,66 @@ fn extract_token_field(entry: &serde_json::Value) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn select_never_returns_dead_credentials() {
+        let tmp = TempDir::new().unwrap();
+        let mut pool = CredentialPool::open(tmp.path());
+        pool.add_credential("openai", "dead1", "sk-dead", "manual");
+        pool.add_credential("openai", "live1", "sk-live", "manual");
+        pool.record_failure("openai", "dead1", Some(401), Some("token_revoked"), 100);
+        for strategy in [
+            PoolStrategy::FillFirst,
+            PoolStrategy::RoundRobin,
+            PoolStrategy::Random,
+            PoolStrategy::LeastUsed,
+        ] {
+            pool.set_strategy(strategy);
+            for _ in 0..8 {
+                let picked = pool.select("openai", 101).expect("live credential");
+                assert_eq!(picked.id, "live1");
+            }
+        }
+        // Even once cooldown windows elapse, Dead stays dead.
+        pool.record_failure("openai", "live1", Some(429), None, 100);
+        assert!(pool
+            .select("openai", u64::MAX)
+            .is_some_and(|c| c.id == "live1"));
+        let dead = pool
+            .list(Some("openai"))
+            .into_iter()
+            .find(|c| c.id == "dead1")
+            .unwrap();
+        assert_eq!(dead.status, CredStatus::Dead);
+    }
+
+    #[test]
+    fn select_returns_none_when_only_dead_remain() {
+        let tmp = TempDir::new().unwrap();
+        let mut pool = CredentialPool::open(tmp.path());
+        pool.add_credential("openai", "only", "sk-only", "manual");
+        pool.record_failure("openai", "only", Some(401), Some("invalid_grant"), 1);
+        assert!(pool.select("openai", u64::MAX).is_none());
+    }
+
+    #[test]
+    fn select_excluding_skips_listed_ids() {
+        let tmp = TempDir::new().unwrap();
+        let mut pool = CredentialPool::open(tmp.path());
+        pool.add_credential("openai", "a", "sk-a", "manual");
+        pool.add_credential("openai", "b", "sk-b", "manual");
+        let picked = pool
+            .select_excluding("openai", 1, &["a".to_string()])
+            .unwrap();
+        assert_eq!(picked.id, "b");
+        assert!(pool
+            .select_excluding("openai", 1, &["a".to_string(), "b".to_string()])
+            .is_none());
+    }
 }
