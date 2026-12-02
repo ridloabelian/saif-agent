@@ -38,7 +38,7 @@
       </p>
       <ul>
         <li><strong>Single Static Binaries</strong> — Compiles cleanly to <code>saif</code> (<code>14 MB</code>) and <code>saif-acp</code> (<code>11 MB</code>) with bundled SQLite FTS5, <code>rustls</code> TLS, and an embedded <code>224 KB</code> WASM dashboard.</li>
-        <li><strong>Verified Behavioral Parity</strong> — Tested against <strong>120 golden oracle vectors</strong> across 10 <code>.jsonl</code> suites and <strong>40 automated E2E &amp; unit suites</strong> with zero compiler warnings.</li>
+        <li><strong>Verified Behavioral Parity</strong> — Tested against <strong>130 golden oracle vectors</strong> across 10 <code>.jsonl</code> suites and <strong>174 automated E2E &amp; unit tests</strong> with zero compiler warnings.</li>
         <li><strong>Continuous Upstream Tracking</strong> — Classifies upstream diffs automatically via <code>conformance/UPSTREAM_LOCK.json</code> and <code>saif upstream diff --port-only</code>.</li>
       </ul>
     </td>

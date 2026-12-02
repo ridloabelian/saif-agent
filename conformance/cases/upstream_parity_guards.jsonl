@@ -10,3 +10,13 @@
 {"op":"upstream_classify","name":"redact_module_port","path":"agent/redact_db_url.py","status":"A","expected_class":"port_required","expected_subsystem":"profile_secrets"}
 {"op":"upstream_classify","name":"gateway_run_port","path":"gateway/run.py","status":"M","expected_class":"port_required","expected_subsystem":"gateway_platforms"}
 {"op":"upstream_classify","name":"web_router_port","path":"hermes_cli/web_routers/config_router.py","status":"M","expected_class":"port_required","expected_subsystem":"web_dashboard"}
+{"op":"redact_sensitive_text","name":"cli_flag_api_key_equals","input":"mytool --api-key=xyz789","expected":"mytool --api-key=[REDACTED_SECRET]"}
+{"op":"redact_sensitive_text","name":"cli_flag_short_k_in_parens","input":"run(--secret=s3cr3t, -k mykey)","expected":"run(--secret=[REDACTED_SECRET], -k [REDACTED_SECRET])"}
+{"op":"redact_sensitive_text","name":"cli_flag_password_space","input":"--password hunter2","expected":"--password [REDACTED_SECRET]"}
+{"op":"redact_sensitive_text","name":"cli_flag_prose_dash_words_untouched","input":"this is a non-token value and a pre-password-check step","expected":"this is a non-token value and a pre-password-check step"}
+{"op":"upstream_classify","name":"approval_detection_port","path":"approval/detection.py","status":"M","expected_class":"port_required","expected_subsystem":"tools_sandbox_cdp"}
+{"op":"upstream_classify","name":"terminal_backends_port","path":"terminal_backends/docker.py","status":"M","expected_class":"port_required","expected_subsystem":"tools_sandbox_cdp"}
+{"op":"upstream_classify","name":"speech_stt_port","path":"speech/stt.py","status":"A","expected_class":"port_required","expected_subsystem":"tools_sandbox_cdp"}
+{"op":"upstream_classify","name":"agent_redaction_dir_port","path":"agent/redaction/cli_flags.py","status":"A","expected_class":"port_required","expected_subsystem":"profile_secrets"}
+{"op":"upstream_classify","name":"bootstrap_installer_runtime_specific","path":"apps/bootstrap-installer/main.rs","status":"M","expected_class":"skip_runtime_specific","expected_subsystem":null}
+{"op":"upstream_classify","name":"agents_md_noise","path":"AGENTS.md","status":"M","expected_class":"ignored_noise","expected_subsystem":null}

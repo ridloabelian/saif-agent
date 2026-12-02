@@ -29,6 +29,12 @@ use std::fs;
 use std::path::PathBuf;
 use tempfile::TempDir;
 
+// Compile the WASM dashboard crate's pure-Rust terminal model natively so the conformance suite
+// can replay VT100/ANSI CSI sequences against the exact source shipped in `saif_web_ui.wasm`.
+#[allow(dead_code, clippy::all)]
+#[path = "../../../apps/saif-web-ui/src/lib.rs"]
+mod web_ui;
+
 fn cases_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -517,7 +523,7 @@ fn replay_media_exec_helpers_oracle() {
 #[test]
 fn replay_upstream_parity_guards_oracle() {
     let cases = load_jsonl("upstream_parity_guards.jsonl");
-    assert_eq!(cases.len(), 12);
+    assert_eq!(cases.len(), 22);
 
     let lock_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -587,4 +593,39 @@ fn replay_upstream_parity_guards_oracle() {
             other => panic!("unexpected upstream guard op {other}"),
         }
     }
+}
+
+#[test]
+fn replay_wasm_terminal_screen_buffer_csi_cursor_positioning() {
+    use web_ui::TerminalScreenBuffer;
+
+    // `ESC[row;colH` is 1-based and lands text at the requested cell.
+    let mut b = TerminalScreenBuffer::new(10, 5);
+    b.feed_text("\x1b[3;4HX");
+    assert_eq!(b.cells[2][3], 'X');
+    b.feed_text("\x1b[1;1fY");
+    assert_eq!(b.cells[0][0], 'Y');
+    b.feed_text("\x1b[99;99HQ");
+    assert_eq!(b.cells[4][9], 'Q');
+
+    // A/B/C/D relative moves.
+    let mut b = TerminalScreenBuffer::new(10, 5);
+    b.feed_text("\x1b[3;3H\x1b[2A");
+    assert_eq!((b.cursor_row, b.cursor_col), (0, 2));
+    b.feed_text("\x1b[2B\x1b[3C");
+    assert_eq!((b.cursor_row, b.cursor_col), (2, 5));
+    b.feed_text("\x1b[2D");
+    assert_eq!(b.cursor_col, 3);
+
+    // `ESC[K` erases from the cursor to end of line; `2K` erases the whole line.
+    let mut b = TerminalScreenBuffer::new(5, 2);
+    b.feed_text("abcde\x1b[1;3H\x1b[K");
+    assert_eq!(b.render_lines()[0], "ab");
+    b.feed_text("\x1b[1;1Hzzzzz\x1b[1;3H\x1b[2K");
+    assert_eq!(b.render_lines()[0], "");
+
+    // DEC private modes and OSC titles are consumed silently.
+    let mut b = TerminalScreenBuffer::new(20, 3);
+    b.feed_text("\x1b[?25l\x1b]0;title\x07ok\x1b[?25h");
+    assert_eq!(b.render_lines()[0], "ok");
 }

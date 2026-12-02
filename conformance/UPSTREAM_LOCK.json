@@ -2,9 +2,9 @@
   "schema_version": 1,
   "upstream_repo": "https://github.com/NousResearch/hermes-agent.git",
   "tracked_branch": "main",
-  "synced_commit": "aeb5a071069dbd85d85f2c8d44337f16df29d475",
-  "synced_at": "2026-11-21T10:52:31.599177378+00:00",
-  "synced_subject": "fix(telegram): a late plugin's group-99 handler runs ahead of the observer",
+  "synced_commit": "2a99d9c5d74357b4085048b92a92abb23fc2a48e",
+  "synced_at": "2026-12-02T03:36:21.862817959+00:00",
+  "synced_subject": "fix(credential-pool): a rotation onto an expired Anthropic or plugin login no longer holds the pool lock across a POST",
   "ignore_globs": [
     "plugin-catalog/**",
     "contributors/**",
@@ -46,7 +46,12 @@
     "apps/desktop/**/*.test.*",
     "apps/desktop/**/*.spec.*",
     "apps/desktop/*.md",
-    "web/**/*.test.*"
+    "web/**/*.test.*",
+    "optional-mcps/**",
+    "AGENTS.md",
+    "**/AGENTS.md",
+    "lefthook.yml",
+    "*.example"
   ],
   "runtime_specific_prefixes": [
     "hermes_cli/hermes_bootstrap",
@@ -64,7 +69,11 @@
     "apps/desktop/package",
     "apps/desktop/electron",
     "apps/shared/",
-    "hermes_cli/runtime_state.py"
+    "hermes_cli/runtime_state.py",
+    "hermes_bootstrap.py",
+    "hermes_agent/compat/",
+    "apps/bootstrap-installer/",
+    "hermes_logging.py"
   ],
   "subsystems": [
     {
@@ -74,7 +83,11 @@
         "hermes_constants.py",
         "agent/secret_scope.py",
         "agent/secret_sources/",
-        "agent/redact_"
+        "agent/redact_",
+        "hermes_scope.py",
+        "hermes_constants_scratch",
+        "utils/",
+        "agent/redaction/"
       ],
       "rust_targets": [
         "crates/saif-config/src/profile.rs",
@@ -160,7 +173,9 @@
         "session_rules/",
         "hermes_state",
         "kanban_db.py",
-        "hermes_cli/kanban"
+        "hermes_cli/kanban",
+        "persistence_assembly.py",
+        "session_retention.py"
       ],
       "rust_targets": [
         "crates/saif-persistence/src/schema.rs",
@@ -179,7 +194,12 @@
       "hermes_prefixes": [
         "model_tools.py",
         "toolsets.py",
-        "tools/"
+        "tools/",
+        "terminal_backends/",
+        "approval/",
+        "speech/",
+        "browser/",
+        "toolset_distributions.py"
       ],
       "rust_targets": [
         "crates/saif-tools/src/registry.rs",
@@ -243,7 +263,8 @@
       "id": "cron_scheduler",
       "description": "Schedule parser, catch-up grace, advance_before_dispatch, tick lock, live execution",
       "hermes_prefixes": [
-        "cron/"
+        "cron/",
+        "hermes_time.py"
       ],
       "rust_targets": [
         "crates/saif-cron/src/schedule.rs",
@@ -261,7 +282,8 @@
       "hermes_prefixes": [
         "gateway/",
         "plugins/platforms/",
-        "hermes_cli/gateway"
+        "hermes_cli/gateway",
+        "bots/"
       ],
       "rust_targets": [
         "crates/saif-gateway/src/multiplex.rs",

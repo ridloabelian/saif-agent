@@ -29,7 +29,7 @@
 | `apps/saif-desktop` | `apps/desktop/` | done | Pure-Rust Tauri v2 desktop shell (`build.rs`, `ServeSidecarConfig`, SHA-256 updater check) |
 | `saif-acp` | `acp_adapter/` | done | Native `saif-acp` stdio server |
 | `saif-cli` | `cli.py`, `hermes_cli/main.py`, `subcommands/` | done | Unified `saif` binary + all subcommands (`auth`, `batch --resume`, `gateway`, etc.) |
-| `saif-conformance` | `conformance/cases/*.jsonl` + invariant suite | done | 108 golden oracle cases across 9 suites + full Waves 1–6 E2E suite |
+| `saif-conformance` | `conformance/cases/*.jsonl` + invariant suite | done | 130 golden oracle cases across 10 suites + full Waves 1–6 and hardening-wave E2E suites |
 
 ### Wave 3 — Full Provider & Transport Parity
 | Unit / Feature | Hermes Modules Covered | Status | Notes |
@@ -77,16 +77,16 @@ Verified after final Phases 1–7 edits on `rustc 1.100.0` / `cargo 1.100.0`:
   - `cargo fmt --all -- --check`: passed (exit `0`).
   - `cargo clippy --workspace --all-targets -- -D warnings` + `apps/saif-web-ui`: passed across all workspace crates with `0` warnings.
   - Stub scan (`grep -rn --include="*.rs" "todo!\|unimplemented!" crates/ apps/`): `0` matches (`ZERO_STUBS`).
-- **Automated Test Suites (`cargo test --workspace` + `saif-web-ui`)**: **41 passed, 0 failed, 0 ignored**:
+- **Automated Test Suites (`cargo test --workspace` + `saif-web-ui`)**: **174 passed, 0 failed, 0 ignored** (`163` workspace + `11` `saif-web-ui`; verified at upstream sync `2a99d9c5d743`):
   - `saif-platform` unit tests: **4 passed**.
-  - `saif-conformance` `tests/oracle_replay.rs`: **10 passed** replaying **120 golden behavioral cases** across 10 `.jsonl` files (`cron_schedules.jsonl` [31], `patch_fuzzy.jsonl` [11], `skills_frontmatter.jsonl` [7], `prompt_injection_scan.jsonl` [7], `sqlite_fts_preview.jsonl` [5], `profile_paths.jsonl` [6], `codex_transport.jsonl` [14], `batch_sharegpt.jsonl` [9], `media_exec_helpers.jsonl` [18], `upstream_parity_guards.jsonl` [12]).
+  - `saif-conformance` `tests/oracle_replay.rs`: **22 passed** (10 oracle replays + native WASM `TerminalScreenBuffer` CSI replay + the 11 `saif-web-ui` unit tests compiled in) replaying **130 golden behavioral cases** across 10 `.jsonl` files (`cron_schedules.jsonl` [31], `patch_fuzzy.jsonl` [11], `skills_frontmatter.jsonl` [7], `prompt_injection_scan.jsonl` [7], `sqlite_fts_preview.jsonl` [5], `profile_paths.jsonl` [6], `codex_transport.jsonl` [14], `batch_sharegpt.jsonl` [9], `media_exec_helpers.jsonl` [18], `upstream_parity_guards.jsonl` [22: CLI credential-flag redaction + `approval/`, `terminal_backends/`, `speech/`, `agent/redaction/` classification]).
   - `saif-conformance` `tests/invariants_e2e.rs`: **7 passed**.
   - `saif-conformance` `tests/waves3_6_e2e.rs`: **6 passed**.
-  - `saif-conformance` `tests/phases1_7_e2e.rs`: **9 passed** (SQLite session hydration & durable compaction, `delegate_task` + Kanban + trusted MCP + plugin hooks, `36` providers + live `CredentialPool` failover + Anthropic SSE, multi-profile Hermes migration & boundary guard, `/stop`/queue drain/Telegram draft streaming, WASM asset + CSP + 404 + real-time WS streaming, `UpstreamLock` classifier, real-world `~/.hermes` polymorphic config & lossless cron compat, upstream security/SSRF/gateway sync guards).
-  - `saif-cli` `tests/cli_e2e.rs`: **4 passed** (`saif doctor` verifying `36 built-in profiles`, `cron tick` live execution, `upstream status/diff/ack`, `gateway`, `auth`, `mcp`, `kanban`, `profile`, `migrate`).
-  - `apps/saif-web-ui` unit tests (`cargo test --manifest-path apps/saif-web-ui/Cargo.toml`): **1 passed** (`wasm_ui_terminal_buffer_and_tabs_work`).
+  - `saif-conformance` `tests/phases1_7_e2e.rs`: **14 passed** (hardening wave: multiplex `SecretScope` `${VAR}` fail-closed + CLI flag redaction, cron `../`/metacharacter rejection + `*/2` DOW step + downtime grace skip + stale `.tick.lock` dead-PID recovery, IPv6 `fe80::1`/`::ffff:127.0.0.1` SSRF + V4A `Move` protected destination + `approval` dangerous-command block + STT `multipart/form-data` wire check, gateway `/v1/chat/completions` `API_SERVER_KEY` 401/200 + multi-turn + SSE `stream: true`, `saif-acp` `session/load` + streaming `session/update`; plus SQLite session hydration & durable compaction, `delegate_task` + Kanban + trusted MCP + plugin hooks, `36` providers + live `CredentialPool` failover + Anthropic SSE, multi-profile Hermes migration & boundary guard, `/stop`/queue drain/Telegram draft streaming, WASM asset + CSP + 404 + real-time WS streaming, `UpstreamLock` classifier, real-world `~/.hermes` polymorphic config & lossless cron compat, upstream security/SSRF/gateway sync guards).
+  - `saif-cli` `tests/cli_e2e.rs`: **10 passed** (`saif doctor` verifying `36 built-in profiles`, `cron tick` live execution, `upstream status/diff/ack`, `gateway`, `auth`, `mcp`, `kanban`, `profile`, `migrate`).
+  - `apps/saif-web-ui` unit tests (`cargo test --manifest-path apps/saif-web-ui/Cargo.toml`): **11 passed** (full VT100/CSI cursor positioning, erase modes, DEC private modes/OSC consumption, split-sequence buffering).
 - **WebAssembly & Desktop Targets**:
-  - `cargo build --manifest-path apps/saif-web-ui/Cargo.toml --target wasm32-unknown-unknown --release`: passed (exit `0`), emitting `saif_web_ui.wasm` (`224K`, identical to embedded `crates/saif-web/assets/saif_web_ui.wasm`).
+  - `cargo build --manifest-path apps/saif-web-ui/Cargo.toml --target wasm32-unknown-unknown --release`: passed (exit `0`), emitting `saif_web_ui.wasm` (`228K`, export ABI identical to embedded `crates/saif-web/assets/saif_web_ui.wasm` per `.github/workflows/ci.yml` parity check).
   - `apps/saif-desktop/src-tauri`: pure-Rust Tauri v2 shell (`build.rs`, `tauri.conf.json`, `src/main.rs`), excluded from headless Linux workspace build because `webkit2gtk` GUI libraries are not installed on this server.
 - **Cold Startup Baseline (`--version`, measured on Wave 1–2 release binary)**:
   - `./target/release/saif --version` (5 runs, isolated temp `SAIF_HOME`): median `2.51 ms` vs `~/.local/bin/hermes --version` (2 read-only runs): median `575.83 ms` (`229.4x` faster).

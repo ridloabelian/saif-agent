@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dev-dependencies]
+saif-acp = { path = "../saif-acp" }
 saif-config = { path = "../saif-config" }
 saif-core = { path = "../saif-core" }
 saif-cron = { path = "../saif-cron" }
