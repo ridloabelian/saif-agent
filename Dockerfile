@@ -18,10 +18,11 @@ RUN apt-get update \
 
 COPY --from=builder /src/target/release/saif /usr/local/bin/saif
 COPY --from=builder /src/target/release/saif-acp /usr/local/bin/saif-acp
+COPY --from=builder /src/LICENSE /src/NOTICE /usr/share/doc/saif-agent/
 
 USER saif
 ENV SAIF_HOME=/data/.saif
-EXPOSE 8788 8642
+EXPOSE 8787 8788
 
 ENTRYPOINT ["saif"]
 CMD ["status"]

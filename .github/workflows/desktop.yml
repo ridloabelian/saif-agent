@@ -46,8 +46,8 @@ jobs:
       - name: Build Tauri desktop bundle
         working-directory: apps/saif-desktop/src-tauri
         run: |
-          cargo check
-          npx --yes @tauri-apps/cli@^2 build --no-bundle || cargo build --release
+          cargo check --release
+          npx --yes @tauri-apps/cli@^2 build --no-bundle
 
       - uses: actions/upload-artifact@v4
         with:

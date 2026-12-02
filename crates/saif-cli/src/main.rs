@@ -1,9 +1,9 @@
 use clap::{Parser, Subcommand};
 use saif_config::{
     atomic_yaml_write, clear_named_profile_deleted, default_saif_root, list_live_profiles,
-    load_cli_config, load_config, load_effective_saif_config, mark_named_profile_deleted,
-    migrate_from_hermes, parse_git_name_status, validate_profile_id, ProfileScope, SaifConfig,
-    SecretScope, UpstreamLock,
+    load_config, load_effective_saif_config, mark_named_profile_deleted, migrate_from_hermes,
+    parse_git_name_status, validate_profile_id, ProfileScope, SaifConfig, SecretScope,
+    UpstreamLock,
 };
 use saif_core::{run_batch_dataset, AgentRunner, TurnOptions};
 use saif_cron::{CronScheduler, CronStore};
@@ -23,13 +23,14 @@ use saif_tools::{
 use saif_tui::{run_tui, run_tui_gateway};
 use saif_web::{run_web_server, WebState};
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -325,6 +326,12 @@ enum KanbanAction {
         body: Option<String>,
         #[arg(long)]
         assignee: Option<String>,
+        /// Task priority (higher runs first)
+        #[arg(long, default_value_t = 0)]
+        priority: i64,
+        /// Parent task id this task depends on (repeatable); task starts blocked
+        #[arg(long = "depends-on")]
+        depends_on: Vec<String>,
     },
     Show {
         id: String,
@@ -388,19 +395,16 @@ struct RuntimeBundle {
     cwd: PathBuf,
 }
 
-async fn build_runtime(
-    profile_name: Option<&str>,
-    effective: bool,
-) -> anyhow::Result<RuntimeBundle> {
+async fn build_runtime(profile_name: Option<&str>) -> anyhow::Result<RuntimeBundle> {
     let root = default_saif_root();
     let multiplex = ProfileScope::detect_multiplex_active(&root);
     let profile = Arc::new(ProfileScope::for_profile(root, profile_name, multiplex)?);
     profile.ensure_layout()?;
-    let cfg = Arc::new(if effective {
-        load_effective_saif_config(&profile.home_dir, Some(&profile.secrets))?
-    } else {
-        load_cli_config(&profile.home_dir)?
-    });
+    // Always expand `${VAR}` placeholders through the profile's fail-closed `SecretScope`.
+    let cfg = Arc::new(load_effective_saif_config(
+        &profile.home_dir,
+        Some(&profile.secrets),
+    )?);
     let store =
         SqliteStore::open_with_journal_mode(&profile.state_db_path(), &cfg.database.journal_mode)?;
     let registry = ToolRegistry::new();
@@ -445,11 +449,11 @@ async fn build_runtime(
 }
 
 async fn build_cli_runtime(profile_name: Option<&str>) -> anyhow::Result<RuntimeBundle> {
-    build_runtime(profile_name, false).await
+    build_runtime(profile_name).await
 }
 
 async fn build_effective_runtime(profile_name: Option<&str>) -> anyhow::Result<RuntimeBundle> {
-    build_runtime(profile_name, true).await
+    build_runtime(profile_name).await
 }
 
 #[tokio::main]
@@ -465,26 +469,8 @@ async fn main() -> anyhow::Result<()> {
     if let Some(prompt) = cli.query.as_deref() {
         let rt = build_cli_runtime(cli.profile.as_deref()).await?;
         return ProfileScope::run_scoped(Arc::clone(&rt.profile), async move {
-            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-            let printer = tokio::spawn(async move {
-                let mut streamed = false;
-                while let Some(ev) = ev_rx.recv().await {
-                    match ev {
-                        saif_core::AgentEvent::ContentDelta(d) => {
-                            streamed = true;
-                            print!("{d}");
-                            let _ = io::stdout().flush();
-                        }
-                        saif_core::AgentEvent::FinalResponse(full) => {
-                            if !streamed && !full.is_empty() {
-                                print!("{full}");
-                            }
-                            println!();
-                        }
-                        _ => {}
-                    }
-                }
-            });
+            let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+            let printer = spawn_stream_printer(ev_rx);
             let opts = TurnOptions {
                 session_id: cli.session.clone(),
                 source: "oneshot".to_string(),
@@ -575,28 +561,39 @@ async fn main() -> anyhow::Result<()> {
                 "Providers:    {} built-in profiles",
                 builtin_providers().len()
             );
+            let multiplex = ProfileScope::detect_multiplex_active(&root);
+            match ProfileScope::for_profile(root, cli.profile.as_deref(), multiplex) {
+                Ok(profile) => {
+                    let failures = run_profile_doctor(&profile);
+                    if failures > 0 {
+                        anyhow::bail!("doctor found {failures} failing check(s)");
+                    }
+                }
+                Err(e) => {
+                    println!("Profile:      FAIL ({e})");
+                    anyhow::bail!("doctor could not resolve profile: {e}");
+                }
+            }
             Ok(())
         }
         Some(Commands::Config { action }) => {
             let rt = build_runtime_for_config(cli.profile.as_deref()).await?;
             match action {
                 ConfigAction::Show => {
-                    println!("{}", serde_json::to_string_pretty(rt.cfg.as_ref())?);
+                    // `rt.cfg` has `${VAR}` placeholders expanded; never echo raw secrets.
+                    println!(
+                        "{}",
+                        saif_config::redact_sensitive_text(&serde_json::to_string_pretty(
+                            rt.cfg.as_ref()
+                        )?)
+                    );
                 }
                 ConfigAction::Set { key, value } => {
-                    let mut cfg = load_config(&rt.profile.home_dir)?;
-                    match key.as_str() {
-                        "model" => cfg.model = value,
-                        "provider" => cfg.provider = value,
-                        "display.skin" => cfg.display.skin = value,
-                        "display.language" => cfg.display.language = value,
-                        "terminal.backend" => cfg.terminal.backend = value,
-                        other => {
-                            cfg.extra
-                                .insert(other.to_string(), serde_json::Value::String(value));
-                        }
-                    }
-                    atomic_yaml_write(&rt.profile.config_path(), &cfg)?;
+                    // Start from the unexpanded config so `${VAR}` placeholders are never
+                    // persisted as resolved secrets.
+                    let cfg = load_config(&rt.profile.home_dir)?;
+                    let updated = apply_config_set(&cfg, &key, &value)?;
+                    atomic_yaml_write(&rt.profile.config_path(), &updated)?;
                     println!("Updated {key} in {}", rt.profile.config_path().display());
                 }
                 ConfigAction::SetSecret { key, value } => {
@@ -765,9 +762,16 @@ async fn main() -> anyhow::Result<()> {
                     title,
                     body,
                     assignee,
+                    priority,
+                    depends_on,
                 } => {
-                    let task =
-                        kb.create_task(&title, body.as_deref(), assignee.as_deref(), 0, &[])?;
+                    let task = kb.create_task(
+                        &title,
+                        body.as_deref(),
+                        assignee.as_deref(),
+                        priority,
+                        &depends_on,
+                    )?;
                     println!("{}", serde_json::to_string_pretty(&task)?);
                 }
                 KanbanAction::Show { id } => {
@@ -907,13 +911,23 @@ async fn main() -> anyhow::Result<()> {
         },
         Some(Commands::Serve { listen }) => {
             let rt = build_effective_runtime(cli.profile.as_deref()).await?;
+            let profile = Arc::clone(&rt.profile);
             let state = build_web_state(rt, true);
-            run_web_server(listen, state).await
+            eprintln!(
+                "Saif Serve listening on http://{listen} (Bearer token: {})",
+                state.session_token
+            );
+            ProfileScope::run_scoped(profile, run_web_server(listen, state)).await
         }
         Some(Commands::Dashboard { listen }) => {
             let rt = build_effective_runtime(cli.profile.as_deref()).await?;
+            let profile = Arc::clone(&rt.profile);
             let state = build_web_state(rt, false);
-            run_web_server(listen, state).await
+            eprintln!(
+                "Saif Dashboard listening on http://{listen}/?token={}",
+                state.session_token
+            );
+            ProfileScope::run_scoped(profile, run_web_server(listen, state)).await
         }
         Some(Commands::Plugins { action }) => {
             let rt = build_cli_runtime(cli.profile.as_deref()).await?;
@@ -986,47 +1000,40 @@ async fn main() -> anyhow::Result<()> {
             format,
         }) => {
             let rt = build_cli_runtime(cli.profile.as_deref()).await?;
-            if format == "raw" {
-                let raw = fs::read_to_string(&input)?;
-                let mut out_lines = Vec::new();
-                for line in raw.lines() {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let item: serde_json::Value = serde_json::from_str(line)?;
-                    let prompt = item.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-                    let opts = TurnOptions {
-                        source: "batch".to_string(),
-                        skip_persistence: true,
-                        cwd: rt.cwd.clone(),
-                        ..TurnOptions::default()
-                    };
-                    let outcome = rt
-                        .agent
-                        .run_conversation(prompt, None, opts, None, CancellationToken::new(), None)
-                        .await?;
-                    out_lines.push(serde_json::to_string(&serde_json::json!({
-                        "prompt": prompt,
-                        "response": outcome.final_response,
-                        "usage": outcome.usage
-                    }))?);
+            let scope = Arc::clone(&rt.profile);
+            let (model, provider, base_url) = (
+                cli.model.clone(),
+                cli.provider.clone(),
+                cli.base_url.clone(),
+            );
+            ProfileScope::run_scoped(scope, async move {
+                if format == "raw" {
+                    let total = run_raw_batch(
+                        &rt,
+                        &input,
+                        &output,
+                        workers,
+                        resume,
+                        (model, provider, base_url),
+                    )
+                    .await?;
+                    println!(
+                        "Processed {total} raw batch entries -> {}",
+                        output.display()
+                    );
+                } else {
+                    let recs =
+                        run_batch_dataset(rt.agent, &input, &output, workers, resume, rt.cwd)
+                            .await?;
+                    println!(
+                        "Processed {} ShareGPT batch entries -> {}",
+                        recs.len(),
+                        output.display()
+                    );
                 }
-                fs::write(&output, out_lines.join("\n") + "\n")?;
-                println!(
-                    "Processed {} raw batch entries -> {}",
-                    out_lines.len(),
-                    output.display()
-                );
-            } else {
-                let recs =
-                    run_batch_dataset(rt.agent, &input, &output, workers, resume, rt.cwd).await?;
-                println!(
-                    "Processed {} ShareGPT batch entries -> {}",
-                    recs.len(),
-                    output.display()
-                );
-            }
-            Ok(())
+                Ok(())
+            })
+            .await
         }
         Some(Commands::Auth { action }) => {
             let rt = build_cli_runtime(cli.profile.as_deref()).await?;
@@ -1426,15 +1433,29 @@ fn build_web_state(rt: RuntimeBundle, headless: bool) -> WebState {
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "saif".to_string());
+    let session_token = std::env::var("SAIF_SERVE_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let pty_args = if rt.profile.is_default {
+        vec!["--tui".to_string()]
+    } else {
+        vec![
+            "-p".to_string(),
+            rt.profile.profile_name.clone(),
+            "--tui".to_string(),
+        ]
+    };
     WebState {
-        session_token: Uuid::new_v4().to_string(),
+        session_token,
         headless,
         profile: rt.profile,
         config: rt.cfg,
         store: Some(rt.store),
         agent: rt.agent,
         pty_program: exe,
-        pty_args: vec!["--tui".to_string()],
+        pty_args,
         cwd: rt.cwd,
     }
 }
@@ -1451,17 +1472,16 @@ async fn run_repl(
         env!("CARGO_PKG_VERSION"),
         rt.profile.profile_name
     );
-    let stdin = io::stdin();
+    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     let mut history: Vec<ChatMessage> = Vec::new();
     let mut session_id = initial_session;
 
     loop {
         print!("saif> ");
         io::stdout().flush()?;
-        let mut line = String::new();
-        if stdin.lock().read_line(&mut line)? == 0 {
+        let Some(line) = stdin.next_line().await? else {
             break;
-        }
+        };
         let prompt = line.trim();
         if prompt.is_empty() {
             continue;
@@ -1490,15 +1510,24 @@ async fn run_repl(
             ..TurnOptions::default()
         };
         let prior = (!history.is_empty()).then(|| history.clone());
-        match rt
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let printer = spawn_stream_printer(ev_rx);
+        let res = rt
             .agent
-            .run_conversation(prompt, prior, opts, None, CancellationToken::new(), None)
-            .await
-        {
+            .run_conversation(
+                prompt,
+                prior,
+                opts,
+                Some(ev_tx),
+                CancellationToken::new(),
+                None,
+            )
+            .await;
+        let _ = printer.await;
+        match res {
             Ok(out) => {
                 session_id = Some(out.session_id);
                 history = out.messages;
-                println!("{}", out.final_response);
             }
             Err(e) => {
                 eprintln!("Error: {e}");
@@ -1506,4 +1535,304 @@ async fn run_repl(
         }
     }
     Ok(())
+}
+
+/// Print `AgentEvent::ContentDelta` chunks live to stdout; falls back to the full final
+/// response when the provider did not stream.
+fn spawn_stream_printer(
+    mut ev_rx: mpsc::UnboundedReceiver<saif_core::AgentEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut streamed = false;
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                saif_core::AgentEvent::ContentDelta(d) => {
+                    streamed = true;
+                    print!("{d}");
+                    let _ = io::stdout().flush();
+                }
+                saif_core::AgentEvent::FinalResponse(full) => {
+                    if !streamed && !full.is_empty() {
+                        print!("{full}");
+                    }
+                    println!();
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
+/// Parse a `config set` value: bool, i64, f64, else string.
+fn parse_config_value(raw: &str) -> serde_json::Value {
+    let trimmed = raw.trim();
+    match trimmed {
+        "true" => return serde_json::Value::Bool(true),
+        "false" => return serde_json::Value::Bool(false),
+        _ => {}
+    }
+    if let Ok(i) = trimmed.parse::<i64>() {
+        return serde_json::Value::from(i);
+    }
+    if let Ok(f) = trimmed.parse::<f64>() {
+        if let Some(n) = serde_json::Number::from_f64(f) {
+            return serde_json::Value::Number(n);
+        }
+    }
+    serde_json::Value::String(raw.to_string())
+}
+
+fn set_nested_json(
+    root: &mut serde_json::Value,
+    key: &str,
+    value: serde_json::Value,
+) -> anyhow::Result<()> {
+    let parts: Vec<&str> = key.split('.').collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        anyhow::bail!("invalid config key '{key}' (empty path segment)");
+    }
+    let mut cur = root;
+    for (idx, part) in parts.iter().enumerate() {
+        let obj = cur.as_object_mut().ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot set '{key}': '{}' is not a mapping",
+                parts[..idx].join(".")
+            )
+        })?;
+        if idx + 1 == parts.len() {
+            obj.insert((*part).to_string(), value);
+            return Ok(());
+        }
+        cur = obj
+            .entry((*part).to_string())
+            .or_insert_with(|| serde_json::Value::Object(Default::default()));
+        if cur.is_null() {
+            *cur = serde_json::Value::Object(Default::default());
+        }
+    }
+    Ok(())
+}
+
+/// Apply `key=value` (dotted path) onto a typed config, round-tripping through JSON.
+/// Falls back to a string value when the smartly-typed value does not fit the field.
+fn apply_config_set(cfg: &SaifConfig, key: &str, raw: &str) -> anyhow::Result<SaifConfig> {
+    let base = serde_json::to_value(cfg)?;
+    let typed = parse_config_value(raw);
+    let mut doc = base.clone();
+    set_nested_json(&mut doc, key, typed.clone())?;
+    match serde_json::from_value::<SaifConfig>(doc) {
+        Ok(updated) => Ok(updated),
+        Err(first) => {
+            if typed.is_string() {
+                return Err(anyhow::anyhow!("invalid value for '{key}': {first}"));
+            }
+            let mut doc = base;
+            set_nested_json(&mut doc, key, serde_json::Value::String(raw.to_string()))?;
+            serde_json::from_value::<SaifConfig>(doc)
+                .map_err(|e| anyhow::anyhow!("invalid value for '{key}': {e}"))
+        }
+    }
+}
+
+/// Profile-level health checks appended to `saif doctor`; returns number of failing checks.
+fn run_profile_doctor(profile: &ProfileScope) -> usize {
+    let mut failures = 0usize;
+    println!(
+        "Profile:      {} ({})",
+        profile.profile_name,
+        profile.home_dir.display()
+    );
+
+    let cfg_path = profile.config_path();
+    let cfg = match load_effective_saif_config(&profile.home_dir, Some(&profile.secrets)) {
+        Ok(cfg) => {
+            if cfg_path.is_file() {
+                println!("config.yaml:  ok ({})", cfg_path.display());
+            } else {
+                println!(
+                    "config.yaml:  not found, using defaults ({})",
+                    cfg_path.display()
+                );
+            }
+            Some(cfg)
+        }
+        Err(e) => {
+            println!("config.yaml:  FAIL ({e})");
+            failures += 1;
+            None
+        }
+    };
+
+    let db_path = profile.state_db_path();
+    if db_path.is_file() {
+        let journal = cfg
+            .as_ref()
+            .map(|c| c.database.journal_mode.clone())
+            .unwrap_or_else(|| "wal".to_string());
+        match SqliteStore::open_with_journal_mode(&db_path, &journal) {
+            Ok(store) => match store.count_sessions() {
+                Ok(n) => println!("state.db:     ok ({n} sessions)"),
+                Err(e) => {
+                    println!("state.db:     FAIL (opened but unreadable: {e})");
+                    failures += 1;
+                }
+            },
+            Err(e) => {
+                println!("state.db:     FAIL ({e})");
+                failures += 1;
+            }
+        }
+    } else {
+        println!("state.db:     not created yet ({})", db_path.display());
+    }
+
+    let env_path = profile.env_path();
+    if env_path.is_file() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            match fs::metadata(&env_path) {
+                Ok(meta) => {
+                    let mode = meta.permissions().mode() & 0o777;
+                    if mode & 0o077 == 0 {
+                        println!(".env:         ok (mode {mode:04o})");
+                    } else {
+                        println!(
+                            ".env:         WARN mode {mode:04o} is group/world accessible; run chmod 600 {}",
+                            env_path.display()
+                        );
+                    }
+                }
+                Err(e) => {
+                    println!(".env:         FAIL ({e})");
+                    failures += 1;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        println!(".env:         present ({})", env_path.display());
+    } else {
+        println!(".env:         not present ({})", env_path.display());
+    }
+    failures
+}
+
+/// `--format raw` batch: concurrent (bounded by `workers`), honors `--resume` and CLI overrides.
+/// Returns the total number of records present in `output` afterwards.
+async fn run_raw_batch(
+    rt: &RuntimeBundle,
+    input: &Path,
+    output: &Path,
+    workers: usize,
+    resume: bool,
+    overrides: (Option<String>, Option<String>, Option<String>),
+) -> anyhow::Result<usize> {
+    let raw = fs::read_to_string(input)?;
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let item: serde_json::Value = serde_json::from_str(line)
+            .map_err(|e| anyhow::anyhow!("invalid JSON on line {}: {e}", idx + 1))?;
+        let prompt = item
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("row-{idx}"));
+        entries.push((id, prompt));
+    }
+
+    let mut prior_lines: Vec<String> = Vec::new();
+    let mut done_ids = std::collections::HashSet::new();
+    if resume && output.is_file() {
+        for line in fs::read_to_string(output)?.lines() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                if let Some(id) = v.get("id").and_then(|x| x.as_str()) {
+                    done_ids.insert(id.to_string());
+                    prior_lines.push(line.to_string());
+                }
+            }
+        }
+    }
+
+    let sem = Arc::new(Semaphore::new(workers.max(1)));
+    let mut set = tokio::task::JoinSet::new();
+    for (order, (id, prompt)) in entries
+        .into_iter()
+        .filter(|(id, _)| !done_ids.contains(id))
+        .enumerate()
+    {
+        let sem = Arc::clone(&sem);
+        let agent = rt.agent.clone();
+        let scope = Arc::clone(&rt.profile);
+        let cwd = rt.cwd.clone();
+        let (model, provider, base_url) = overrides.clone();
+        set.spawn(ProfileScope::run_scoped(scope, async move {
+            let res = async {
+                let _permit = sem
+                    .acquire()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("batch semaphore closed"))?;
+                let opts = TurnOptions {
+                    source: "batch".to_string(),
+                    skip_persistence: true,
+                    model_override: model,
+                    provider_override: provider,
+                    base_url_override: base_url,
+                    cwd,
+                    ..TurnOptions::default()
+                };
+                let outcome = agent
+                    .run_conversation(&prompt, None, opts, None, CancellationToken::new(), None)
+                    .await?;
+                Ok::<String, anyhow::Error>(serde_json::to_string(&serde_json::json!({
+                    "id": id,
+                    "prompt": prompt,
+                    "response": outcome.final_response,
+                    "usage": outcome.usage
+                }))?)
+            }
+            .await;
+            (order, res)
+        }));
+    }
+
+    let mut results: Vec<(usize, String)> = Vec::new();
+    let mut first_err: Option<anyhow::Error> = None;
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok((order, Ok(line))) => results.push((order, line)),
+            Ok((_, Err(e))) => {
+                first_err.get_or_insert(e);
+            }
+            Err(e) => {
+                first_err.get_or_insert(anyhow::anyhow!("batch worker panicked: {e}"));
+            }
+        }
+    }
+    results.sort_by_key(|(order, _)| *order);
+
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut lines = prior_lines;
+    lines.extend(results.into_iter().map(|(_, l)| l));
+    let total = lines.len();
+    let body = if lines.is_empty() {
+        String::new()
+    } else {
+        lines.join("\n") + "\n"
+    };
+    // Persist completed records even if some entries failed so `--resume` can continue.
+    fs::write(output, body)?;
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    Ok(total)
 }
