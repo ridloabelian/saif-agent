@@ -145,6 +145,42 @@ struct VaultFile {
     logins: HashMap<String, VaultLoginItem>,
 }
 
+/// Default selector used to locate the username/email field when no `username_selector` is given.
+pub const DEFAULT_USERNAME_SELECTOR: &str =
+    r#"input[type="email"], input[name="username"], input[name="email"]"#;
+
+/// JS evaluated over CDP that fills the password (and, when non-empty, username) fields after
+/// re-asserting the page origin. Values are JSON-encoded so they cannot break out of the script.
+pub fn build_vault_fill_js(
+    origin: &str,
+    username: &str,
+    password: &str,
+    username_selector: Option<&str>,
+) -> String {
+    let js_str = |raw: &str| serde_json::to_string(raw).unwrap_or_else(|_| "\"\"".to_string());
+    let username_block = if username.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "const ue = document.querySelector({sel}); if (ue) {{ setVal(ue, {user}); out.username = true; }} ",
+            sel = js_str(username_selector.unwrap_or(DEFAULT_USERNAME_SELECTOR)),
+            user = js_str(username),
+        )
+    };
+    format!(
+        "(() => {{ if (window.location.origin !== {origin}) return {{ origin: false, username: false, password: false }}; \
+         const setVal = (el, v) => {{ const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value'); \
+         if (d && d.set) {{ d.set.call(el, v); }} else {{ el.value = v; }} \
+         el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); }}; \
+         const out = {{ origin: true, username: false, password: false }}; \
+         const pw = document.querySelector('input[type=\"password\"], input[name*=\"pass\" i]'); \
+         if (pw) {{ setVal(pw, {password}); out.password = true; }} \
+         {username_block}return out; }})()",
+        origin = js_str(origin),
+        password = js_str(password),
+    )
+}
+
 /// Origin-bound, model-blind browser vault (`tools/browser_vault_tool.py` parity).
 #[derive(Debug, Clone)]
 pub struct BrowserVault {
@@ -392,20 +428,53 @@ pub async fn handle_browser_vault(
             }
 
             // Inject exclusively over WebSocket Runtime.evaluate, re-asserting origin synchronously in JS.
+            // Both credentials are registered so neither can echo back into model-visible output.
             supervisors.redactor.register(&item.password);
-            let pw_json =
-                serde_json::to_string(&item.password).unwrap_or_else(|_| "\"\"".to_string());
-            let expected_orig_json =
-                serde_json::to_string(&item.origin).unwrap_or_else(|_| "\"\"".to_string());
-            let js = format!(
-                "(() => {{ if (window.location.origin !== {expected_orig_json}) return false; \
-                 const el = document.querySelector('input[type=\"password\"], input[name*=\"pass\" i]'); \
-                 if (!el) return false; el.value = {pw_json}; return true; }})()"
+            if !item.username.is_empty() {
+                supervisors.redactor.register(&item.username);
+            }
+            let username_selector = args
+                .get("username_selector")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
+            let js = build_vault_fill_js(
+                &item.origin,
+                &item.username,
+                &item.password,
+                username_selector,
             );
-            let _ = CdpClient::eval_value(&ws_url, &js).await?;
+            let outcome = CdpClient::eval_value(&ws_url, &js).await?;
+            let fill_username = !item.username.is_empty();
+            // The page script reports per-field results; anything else (older CDP shims) is
+            // treated as "fields filled as requested".
+            let (username_ok, password_ok) = match outcome.as_object() {
+                Some(obj) => (
+                    obj.get("username")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    obj.get("password")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                ),
+                None => (fill_username, true),
+            };
+            if !password_ok {
+                return Ok(json!({
+                    "success": false,
+                    "error_type": "field_not_found",
+                    "error": "no password input found on the page",
+                    "origin": item.origin
+                })
+                .to_string());
+            }
+            let mut filled_fields = Vec::new();
+            if fill_username && username_ok {
+                filled_fields.push("username");
+            }
+            filled_fields.push("password");
             Ok(json!({
                 "success": true,
-                "filled_fields": ["password"],
+                "filled_fields": filled_fields,
                 "kind": "login",
                 "origin": item.origin
             })
@@ -414,5 +483,43 @@ pub async fn handle_browser_vault(
         other => Err(ToolError::InvalidArgs(format!(
             "unknown browser_vault action '{other}'"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_js_includes_username_only_when_present() {
+        let with_user =
+            build_vault_fill_js("https://example.com", "alice@example.com", "pw\"1", None);
+        assert!(with_user
+            .contains(r#"input[type=\"email\"], input[name=\"username\"], input[name=\"email\"]"#));
+        assert!(with_user.contains(r#""alice@example.com""#));
+        assert!(with_user.contains(r#""pw\"1""#), "{with_user}");
+        assert!(with_user.contains("window.location.origin !== \"https://example.com\""));
+
+        let no_user = build_vault_fill_js("https://example.com", "", "secret", None);
+        assert!(!no_user.contains("input[name=\\\"username"));
+        assert!(!no_user.contains("out.username = true"));
+        assert!(no_user.contains("out.password = true"));
+    }
+
+    #[test]
+    fn fill_js_honors_custom_username_selector() {
+        let js = build_vault_fill_js("https://a.test", "bob", "pw12345", Some("#login-name"));
+        assert!(js.contains(r##""#login-name""##));
+        assert!(!js.contains("input[name=\\\"email"));
+    }
+
+    #[test]
+    fn redactor_masks_registered_username_and_password() {
+        let r = SecretRedactor::default();
+        r.register("alice@example.com");
+        r.register("SuperSecretPassword123!");
+        let out = r.redact("login alice@example.com / SuperSecretPassword123! done");
+        assert!(!out.contains("alice@example.com"));
+        assert!(!out.contains("SuperSecretPassword123!"));
     }
 }

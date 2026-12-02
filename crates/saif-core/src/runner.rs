@@ -793,6 +793,50 @@ impl AgentRunner {
         output
     }
 
+    /// Derive the child's `SaifConfig` when `delegate_task` requests a `toolsets` string array.
+    ///
+    /// * No / empty / non-string-array `toolsets` -> `None` (child inherits the parent config).
+    /// * When the parent itself is scoped (not `hermes-cli`/`all`/unrestricted), the request is
+    ///   intersected with the parent's toolsets so a child can never widen its own privileges.
+    /// * An empty effective list would mean "everything" to the registry, so it is rejected.
+    fn scoped_child_config(
+        &self,
+        args: &Value,
+    ) -> Result<Option<SaifConfig>, saif_tools::ToolError> {
+        let Some(raw) = args.get("toolsets").and_then(|v| v.as_array()) else {
+            return Ok(None);
+        };
+        let mut requested: Vec<String> = Vec::new();
+        for item in raw {
+            let Some(name) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(saif_tools::ToolError::InvalidArgs(
+                    "'toolsets' must be an array of non-empty strings".to_string(),
+                ));
+            };
+            if !requested.iter().any(|r| r == name) {
+                requested.push(name.to_string());
+            }
+        }
+        if requested.is_empty() {
+            return Ok(None);
+        }
+        let parent = &self.config.toolsets;
+        let parent_unrestricted =
+            parent.is_empty() || parent.iter().any(|t| t == "hermes-cli" || t == "all");
+        if !parent_unrestricted {
+            requested.retain(|name| parent.iter().any(|p| p == name));
+            if requested.is_empty() {
+                return Err(saif_tools::ToolError::InvalidArgs(
+                    "requested toolsets are not permitted by the parent agent's toolsets"
+                        .to_string(),
+                ));
+            }
+        }
+        let mut scoped = (*self.config).clone();
+        scoped.toolsets = requested;
+        Ok(Some(scoped))
+    }
+
     async fn handle_delegate_task(
         &self,
         args: &Value,
@@ -811,6 +855,16 @@ impl AgentRunner {
         let combined_goal = match args.get("context").and_then(|v| v.as_str()) {
             Some(c) if !c.trim().is_empty() => format!("{goal}\n\nContext:\n{c}"),
             _ => goal.to_string(),
+        };
+
+        // Resolve toolset scoping before taking a delegation slot so invalid requests fail fast.
+        let child_runner = match self.scoped_child_config(args)? {
+            Some(scoped_cfg) => {
+                let mut runner = self.clone();
+                runner.config = Arc::new(scoped_cfg);
+                runner
+            }
+            None => self.clone(),
         };
 
         let _permit = self
@@ -836,7 +890,7 @@ impl AgentRunner {
         let timeout_secs = self.config.delegation.child_timeout_seconds.max(1);
         let outcome = tokio::time::timeout(
             Duration::from_secs(timeout_secs),
-            self.run_conversation(
+            child_runner.run_conversation(
                 &combined_goal,
                 None,
                 child_opts,
@@ -861,5 +915,99 @@ impl AgentRunner {
             "api_calls": outcome.api_calls
         })
         .to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use saif_plugins::HookRegistry;
+    use saif_tools::{register_all_builtin_tools, ProcessRegistry, TodoStore};
+    use tempfile::TempDir;
+
+    fn runner_with(tmp: &TempDir, parent_toolsets: Vec<String>) -> AgentRunner {
+        let profile = Arc::new(ProfileScope::for_root(tmp.path().join("home"), false));
+        profile.ensure_layout().unwrap();
+        let cfg = SaifConfig {
+            toolsets: parent_toolsets,
+            ..SaifConfig::default()
+        };
+        let registry = ToolRegistry::new();
+        register_all_builtin_tools(&registry, ProcessRegistry::new(), TodoStore::default());
+        AgentRunner::new(profile, Arc::new(cfg), registry, None, HookRegistry::new())
+    }
+
+    fn child_tool_names(runner: &AgentRunner, cfg: SaifConfig) -> Vec<String> {
+        let ctx = ToolContext {
+            session_id: "s".into(),
+            cwd: std::env::temp_dir(),
+            profile: Arc::clone(&runner.profile),
+            config: Arc::new(cfg),
+            store: None,
+            kanban: None,
+            task_id: None,
+            spawn_depth: 1,
+            is_delegated_child: true,
+        };
+        let mut names: Vec<String> = runner
+            .registry
+            .get_definitions(&ctx, &[])
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn delegate_toolsets_override_scopes_child_tools() {
+        let tmp = TempDir::new().unwrap();
+        let runner = runner_with(&tmp, vec!["hermes-cli".to_string()]);
+
+        assert!(runner
+            .scoped_child_config(&json!({ "goal": "x" }))
+            .unwrap()
+            .is_none());
+        assert!(runner
+            .scoped_child_config(&json!({ "toolsets": [] }))
+            .unwrap()
+            .is_none());
+
+        let scoped = runner
+            .scoped_child_config(&json!({ "toolsets": ["web", "web", " file "] }))
+            .unwrap()
+            .expect("override");
+        assert_eq!(scoped.toolsets, vec!["web".to_string(), "file".to_string()]);
+        // The parent config is untouched.
+        assert_eq!(runner.config.toolsets, vec!["hermes-cli".to_string()]);
+
+        let scoped_web = runner
+            .scoped_child_config(&json!({ "toolsets": ["web"] }))
+            .unwrap()
+            .unwrap();
+        let names = child_tool_names(&runner, scoped_web);
+        assert_eq!(
+            names,
+            vec!["web_extract".to_string(), "web_search".to_string()]
+        );
+        assert!(child_tool_names(&runner, (*runner.config).clone()).len() > names.len());
+    }
+
+    #[test]
+    fn delegate_toolsets_cannot_escalate_beyond_scoped_parent() {
+        let tmp = TempDir::new().unwrap();
+        let runner = runner_with(&tmp, vec!["file".to_string(), "web".to_string()]);
+        let scoped = runner
+            .scoped_child_config(&json!({ "toolsets": ["terminal", "web"] }))
+            .unwrap()
+            .unwrap();
+        assert_eq!(scoped.toolsets, vec!["web".to_string()]);
+        let err = runner
+            .scoped_child_config(&json!({ "toolsets": ["terminal"] }))
+            .unwrap_err();
+        assert!(err.to_string().contains("not permitted"), "{err}");
+        assert!(runner
+            .scoped_child_config(&json!({ "toolsets": [1, 2] }))
+            .is_err());
     }
 }

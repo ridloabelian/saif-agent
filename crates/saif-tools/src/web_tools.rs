@@ -25,7 +25,16 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
                 || v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64
         }
         IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || v6.is_unique_local()
+            // `::ffff:a.b.c.d` must be judged by its embedded IPv4 address, otherwise
+            // `::ffff:127.0.0.1` / `::ffff:169.254.169.254` bypass the IPv4 rules.
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(IpAddr::V4(v4));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
         }
     }
 }
@@ -50,7 +59,14 @@ pub fn validate_public_url(raw_url: &str, allow_private: bool) -> Result<reqwest
             "SSRF guard blocked private/local host '{host}'"
         )));
     }
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    // Use the parsed host: `host_str()` keeps the `[...]` brackets of IPv6 literals, which
+    // `IpAddr::from_str` rejects, so bracketed literals would otherwise skip the IP check.
+    let literal_ip = match url.host() {
+        Some(url::Host::Ipv4(v4)) => Some(IpAddr::V4(v4)),
+        Some(url::Host::Ipv6(v6)) => Some(IpAddr::V6(v6)),
+        _ => None,
+    };
+    if let Some(ip) = literal_ip {
         if is_forbidden_ip(ip) {
             return Err(ToolError::Execution(format!(
                 "SSRF guard blocked non-public IP '{ip}'"
@@ -217,4 +233,45 @@ pub async fn handle_web_search(args: &Value, ctx: &ToolContext) -> Result<String
         "related_topics": val.get("RelatedTopics").cloned().unwrap_or_else(|| json!([]))
     })
     .to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn forbidden(raw: &str) -> bool {
+        is_forbidden_ip(raw.parse::<IpAddr>().unwrap())
+    }
+
+    #[test]
+    fn blocks_ipv4_mapped_ipv6_private_ranges() {
+        assert!(forbidden("::ffff:127.0.0.1"));
+        assert!(forbidden("::ffff:169.254.169.254"));
+        assert!(forbidden("::ffff:100.64.0.1"));
+        assert!(forbidden("::ffff:10.0.0.5"));
+        assert!(!forbidden("::ffff:8.8.8.8"));
+    }
+
+    #[test]
+    fn blocks_ipv6_link_local_multicast_unspecified_loopback_ula() {
+        assert!(forbidden("fe80::1"));
+        assert!(forbidden("ff02::1"));
+        assert!(forbidden("::"));
+        assert!(forbidden("::1"));
+        assert!(forbidden("fd00::1"));
+        assert!(!forbidden("2606:4700:4700::1111"));
+    }
+
+    #[test]
+    fn validate_public_url_rejects_mapped_and_link_local_literals() {
+        for url in [
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data",
+            "http://[fe80::1]/",
+            "http://127.0.0.1/",
+        ] {
+            assert!(validate_public_url(url, false).is_err(), "{url}");
+        }
+        assert!(validate_public_url("http://[::ffff:127.0.0.1]/", true).is_ok());
+    }
 }

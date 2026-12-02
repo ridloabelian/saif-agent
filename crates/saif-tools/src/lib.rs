@@ -10,6 +10,48 @@ pub mod patch_parser;
 pub mod registry;
 pub mod web_tools;
 
+#[cfg(test)]
+pub(crate) mod test_support {
+    use crate::registry::ToolContext;
+    use saif_config::{ProfileScope, SaifConfig};
+    use std::path::Path;
+    use std::sync::Arc;
+
+    /// Build a `ToolContext` rooted in `root` (use a `TempDir`) with default config.
+    pub(crate) fn test_ctx(root: &Path, delegated: bool, cfg: SaifConfig) -> ToolContext {
+        test_ctx_with_env(root, delegated, cfg, "")
+    }
+
+    /// Like [`test_ctx`], but seeds `<home>/.env` with `env_text` before the profile loads.
+    pub(crate) fn test_ctx_with_env(
+        root: &Path,
+        delegated: bool,
+        cfg: SaifConfig,
+        env_text: &str,
+    ) -> ToolContext {
+        let home = root.join("saif_home");
+        if !env_text.is_empty() {
+            std::fs::create_dir_all(&home).expect("mkdir home");
+            std::fs::write(home.join(".env"), env_text).expect("write .env");
+        }
+        let profile = Arc::new(ProfileScope::for_root(home, false));
+        profile.ensure_layout().expect("ensure_layout");
+        let cwd = root.join("work");
+        std::fs::create_dir_all(&cwd).expect("mkdir cwd");
+        ToolContext {
+            session_id: "sess-test".to_string(),
+            cwd,
+            profile,
+            config: Arc::new(cfg),
+            store: None,
+            kanban: None,
+            task_id: None,
+            spawn_depth: 0,
+            is_delegated_child: delegated,
+        }
+    }
+}
+
 pub use browser::{
     normalize_origin, BrowserVault, CdpClient, CdpSupervisorRegistry, SecretRedactor,
     VaultLoginItem,

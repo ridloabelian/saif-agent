@@ -52,10 +52,13 @@ impl ContextCompressor {
         for msg in &mut working[1..protect_tail] {
             if msg.role == MessageRole::Tool && msg.content.len() > 600 {
                 let preview: String = msg.content.chars().take(240).collect();
-                msg.content = format!(
-                    "{preview}\n[PRUNED TOOL OUTPUT ({} chars elided)]",
-                    msg.content.len()
-                );
+                // Only the part that was actually dropped counts as "elided" (not the preview).
+                let elided = msg
+                    .content
+                    .chars()
+                    .count()
+                    .saturating_sub(preview.chars().count());
+                msg.content = format!("{preview}\n[PRUNED TOOL OUTPUT ({elided} chars elided)]");
                 pruned_tool_outputs += 1;
             }
         }
@@ -178,4 +181,53 @@ fn deterministic_fallback_summary(middle: &[ChatMessage]) -> String {
             tools_used.join(", ")
         }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pruned_tool_output_reports_only_elided_chars() {
+        let big = "x".repeat(1000);
+        let messages = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("u1"),
+            ChatMessage::assistant("a1", None, None),
+            ChatMessage::tool("call_1", "terminal", big),
+            ChatMessage::assistant("a2", None, None),
+            ChatMessage::user("u2"),
+            ChatMessage::assistant("a3", None, None),
+            ChatMessage::user("u3"),
+        ];
+        let res = ContextCompressor::compress(&messages, usize::MAX, None, None).await;
+        assert_eq!(res.pruned_tool_outputs, 1);
+        let pruned = &res.messages[3].content;
+        assert!(
+            pruned.ends_with("[PRUNED TOOL OUTPUT (760 chars elided)]"),
+            "{pruned}"
+        );
+        assert!(pruned.starts_with(&"x".repeat(240)));
+    }
+
+    #[tokio::test]
+    async fn pruning_counts_chars_not_bytes_for_multibyte_output() {
+        let big = "é".repeat(700); // 1400 bytes, 700 chars
+        let messages = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("u1"),
+            ChatMessage::assistant("a1", None, None),
+            ChatMessage::tool("call_1", "terminal", big),
+            ChatMessage::assistant("a2", None, None),
+            ChatMessage::user("u2"),
+            ChatMessage::assistant("a3", None, None),
+            ChatMessage::user("u3"),
+        ];
+        let res = ContextCompressor::compress(&messages, usize::MAX, None, None).await;
+        assert!(
+            res.messages[3].content.ends_with("(460 chars elided)]"),
+            "{}",
+            res.messages[3].content
+        );
+    }
 }

@@ -363,18 +363,19 @@ impl AnthropicMessagesTransport {
         }
     }
 
-    fn build_payload(&self, req: &LlmRequest) -> Value {
+    fn build_payload(&self, route: &ResolvedRoute, req: &LlmRequest) -> Value {
+        let cache = route.supports_prompt_caching;
         let mut system_blocks: Vec<Value> = Vec::new();
         let mut messages: Vec<Value> = Vec::new();
 
         for msg in &req.messages {
             match msg.role {
                 MessageRole::System => {
-                    system_blocks.push(json!({
-                        "type": "text",
-                        "text": msg.content,
-                        "cache_control": { "type": "ephemeral" }
-                    }));
+                    let mut block = json!({ "type": "text", "text": msg.content });
+                    if cache {
+                        block["cache_control"] = json!({ "type": "ephemeral" });
+                    }
+                    system_blocks.push(block);
                 }
                 MessageRole::User => {
                     messages.push(json!({
@@ -443,8 +444,10 @@ impl AnthropicMessagesTransport {
                     })
                 })
                 .collect();
-            if let Some(last_tool) = tools.last_mut().and_then(|v| v.as_object_mut()) {
-                last_tool.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+            if cache {
+                if let Some(last_tool) = tools.last_mut().and_then(|v| v.as_object_mut()) {
+                    last_tool.insert("cache_control".into(), json!({ "type": "ephemeral" }));
+                }
             }
             body.insert("tools".into(), Value::Array(tools));
         }
@@ -461,7 +464,7 @@ impl LlmTransport for AnthropicMessagesTransport {
         stream_tx: Option<mpsc::UnboundedSender<StreamChunk>>,
     ) -> Result<LlmResponse, ProviderError> {
         let url = format!("{}/v1/messages", route.base_url);
-        let payload = self.build_payload(request);
+        let payload = self.build_payload(route, request);
         let mut builder = self
             .client
             .post(url)
@@ -632,7 +635,62 @@ pub async fn dispatch_completion(
     router.dispatch(route, request, stream_tx).await
 }
 
+/// Short backoff between retries of a non-pooled rate-limited (429) request.
+const NON_POOLED_429_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Record the failure of the active credential (when pooled) and pick the next eligible pooled
+/// credential for the provider. The pool is opened, mutated, saved, and dropped synchronously so
+/// no pool state or file handle is ever held across `TransportRouter::dispatch`.
+fn rotate_pooled_credential(
+    route: &ResolvedRoute,
+    http_status: Option<u16>,
+    body: &str,
+    tried_ids: &mut Vec<String>,
+) -> Option<crate::credential_pool::PooledCredential> {
+    let home = route.saif_home.as_deref()?;
+    let now_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut pool = CredentialPool::open(home);
+    if let Some(cred_id) = route.pooled_credential_id.as_deref() {
+        let reason = extract_terminal_reason(body);
+        pool.record_failure(
+            &route.provider_id,
+            cred_id,
+            http_status,
+            reason.as_deref(),
+            now_epoch,
+        );
+        if !tried_ids.iter().any(|id| id == cred_id) {
+            tried_ids.push(cred_id.to_string());
+        }
+    }
+    // A failing singleton (`auth.json` / `.env`) must not be "rotated" onto itself: skip any pool
+    // row that carries the very secret that just failed.
+    if let Some(active_key) = route.api_key.as_deref() {
+        for cred in pool.list(Some(&route.provider_id)) {
+            if cred.secret == active_key && !tried_ids.contains(&cred.id) {
+                tried_ids.push(cred.id);
+            }
+        }
+    }
+    let next = pool.select_excluding(&route.provider_id, now_epoch, tried_ids);
+    let _ = pool.save();
+    if let Some(cred) = &next {
+        tried_ids.push(cred.id.clone());
+    }
+    next
+}
+
 /// Dispatch completion with automatic `CredentialPool` cooldown & failover rotation on 401/403/429.
+///
+/// * Never holds pool state across `dispatch`.
+/// * A failing singleton credential (no `pooled_credential_id`) may fall back into the pool when
+///   `saif_home` holds eligible entries for `route.provider_id`.
+/// * Every eligible pool row is tried, up to `max_attempts` total dispatches.
+/// * A non-pooled 429 with no pool alternative is retried (up to `max_attempts`) after a short
+///   backoff.
 pub async fn dispatch_completion_with_failover(
     router: &TransportRouter,
     route: &ResolvedRoute,
@@ -642,57 +700,48 @@ pub async fn dispatch_completion_with_failover(
 ) -> Result<LlmResponse, ProviderError> {
     let mut active_route = route.clone();
     let attempts_limit = max_attempts.max(1);
+    let mut tried_ids: Vec<String> = route.pooled_credential_id.iter().cloned().collect();
 
-    for attempt in 0..attempts_limit {
-        let res = router
+    let mut attempt = 0usize;
+    loop {
+        let err = match router
             .dispatch(&active_route, request, stream_tx.clone())
-            .await;
-        match res {
+            .await
+        {
             Ok(resp) => return Ok(resp),
-            Err(err) => {
-                let fail_info: Option<(Option<u16>, String)> = match &err {
-                    ProviderError::RateLimited { body, .. } => Some((Some(429), body.clone())),
-                    ProviderError::ApiStatus { status, body }
-                        if *status == 401 || *status == 403 =>
-                    {
-                        Some((Some(*status), body.clone()))
-                    }
-                    _ => None,
-                };
-                if let (Some((http_status, body)), Some(home), Some(cred_id)) = (
-                    fail_info,
-                    active_route.saif_home.as_deref(),
-                    active_route.pooled_credential_id.as_deref(),
-                ) {
-                    let now_epoch = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    let reason = extract_terminal_reason(&body);
-                    let mut pool = CredentialPool::open(home);
-                    pool.record_failure(
-                        &active_route.provider_id,
-                        cred_id,
-                        http_status,
-                        reason.as_deref(),
-                        now_epoch,
-                    );
-                    let next = pool.select(&active_route.provider_id, now_epoch);
-                    let _ = pool.save();
-
-                    if attempt + 1 < attempts_limit {
-                        if let Some(next_cred) = next {
-                            active_route.api_key = Some(next_cred.secret);
-                            active_route.pooled_credential_id = Some(next_cred.id);
-                            continue;
-                        }
-                    }
-                }
-                return Err(err);
+            Err(err) => err,
+        };
+        attempt += 1;
+        let fail_info: Option<(Option<u16>, String)> = match &err {
+            ProviderError::RateLimited { body, .. } => Some((Some(429), body.clone())),
+            ProviderError::ApiStatus { status, body } if *status == 401 || *status == 403 => {
+                Some((Some(*status), body.clone()))
             }
+            _ => None,
+        };
+        let Some((http_status, body)) = fail_info else {
+            return Err(err);
+        };
+
+        // Always record the failure / pick the next row so cooldowns persist even on the last
+        // attempt.
+        let was_pooled = active_route.pooled_credential_id.is_some();
+        let next = rotate_pooled_credential(&active_route, http_status, &body, &mut tried_ids);
+
+        if attempt >= attempts_limit {
+            return Err(err);
         }
+        if let Some(next_cred) = next {
+            active_route.api_key = Some(next_cred.secret);
+            active_route.pooled_credential_id = Some(next_cred.id);
+            continue;
+        }
+        if !was_pooled && matches!(err, ProviderError::RateLimited { .. }) {
+            tokio::time::sleep(NON_POOLED_429_BACKOFF).await;
+            continue;
+        }
+        return Err(err);
     }
-    unreachable!()
 }
 
 fn extract_terminal_reason(body: &str) -> Option<String> {
@@ -853,4 +902,247 @@ async fn parse_anthropic_sse_stream(
         let _ = tx.send(StreamChunk::Done(parsed.clone()));
     }
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::ApiMode;
+    use crate::credential_pool::{CredStatus, CredentialPool};
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex};
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    type Seen = Arc<Mutex<Vec<String>>>;
+
+    /// Minimal HTTP/1.1 mock: `handler(bearer_token, request_index) -> (status, json_body)`.
+    async fn spawn_mock<F>(handler: F) -> (SocketAddr, Seen)
+    where
+        F: Fn(&str, usize) -> (u16, String) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen);
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen_srv = Arc::clone(&seen_srv);
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut bearer = String::new();
+                    let mut content_len = 0usize;
+                    for line in head.lines() {
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(v) = lower.strip_prefix("authorization:") {
+                            bearer = v.trim().trim_start_matches("bearer ").to_string();
+                        }
+                        if let Some(v) = lower.strip_prefix("content-length:") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    while buf.len() < header_end + content_len {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let idx = {
+                        let mut g = seen_srv.lock().unwrap();
+                        g.push(bearer.clone());
+                        g.len() - 1
+                    };
+                    let (status, body) = handler(&bearer, idx);
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    fn ok_body(text: &str) -> String {
+        json!({
+            "choices": [{ "index": 0, "message": { "role": "assistant", "content": text }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 1, "completion_tokens": 1 }
+        })
+        .to_string()
+    }
+
+    fn route_for(addr: SocketAddr, home: Option<&std::path::Path>, key: &str) -> ResolvedRoute {
+        ResolvedRoute {
+            provider_id: "custom".into(),
+            base_url: format!("http://{addr}"),
+            api_mode: ApiMode::ChatCompletions,
+            model: "m".into(),
+            api_key: Some(key.into()),
+            omit_temperature: false,
+            supports_prompt_caching: false,
+            multiplex_active: false,
+            pooled_credential_id: None,
+            saif_home: home.map(std::path::Path::to_path_buf),
+            aws_region: None,
+            aws_access_key_id: None,
+            aws_secret_access_key: None,
+            aws_session_token: None,
+            aws_profile: None,
+        }
+    }
+
+    fn req() -> LlmRequest {
+        LlmRequest {
+            model: "m".into(),
+            messages: vec![crate::types::ChatMessage::user("hi")],
+            ..LlmRequest::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn failing_singleton_falls_back_into_credential_pool() {
+        let (addr, seen) = spawn_mock(|key, _| match key {
+            "sk-pool-ok" => (200, ok_body("from-pool")),
+            _ => (401, json!({ "error": "bad" }).to_string()),
+        })
+        .await;
+        let tmp = TempDir::new().unwrap();
+        let mut pool = CredentialPool::open(tmp.path());
+        pool.add_credential("custom", "p1", "sk-pool-ok", "manual");
+        pool.save().unwrap();
+
+        let route = route_for(addr, Some(tmp.path()), "sk-singleton");
+        let out =
+            dispatch_completion_with_failover(&TransportRouter::new(), &route, &req(), 3, None)
+                .await
+                .unwrap();
+        assert_eq!(out.content, "from-pool");
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            ["sk-singleton", "sk-pool-ok"]
+        );
+    }
+
+    #[tokio::test]
+    async fn failover_tries_every_eligible_row_and_never_dead_ones() {
+        let (addr, seen) = spawn_mock(|key, _| match key {
+            "sk-c" => (200, ok_body("third")),
+            _ => (429, json!({ "error": "rate_limit" }).to_string()),
+        })
+        .await;
+        let tmp = TempDir::new().unwrap();
+        let mut pool = CredentialPool::open(tmp.path());
+        pool.add_credential("custom", "dead", "sk-dead", "manual");
+        pool.add_credential("custom", "a", "sk-a", "manual");
+        pool.add_credential("custom", "b", "sk-b", "manual");
+        pool.add_credential("custom", "c", "sk-c", "manual");
+        pool.record_failure("custom", "dead", Some(401), Some("token_revoked"), 1);
+        pool.save().unwrap();
+
+        let route = route_for(addr, Some(tmp.path()), "sk-singleton");
+        let out =
+            dispatch_completion_with_failover(&TransportRouter::new(), &route, &req(), 6, None)
+                .await
+                .unwrap();
+        assert_eq!(out.content, "third");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen, ["sk-singleton", "sk-a", "sk-b", "sk-c"]);
+        assert!(!seen.iter().any(|k| k == "sk-dead"));
+
+        let reloaded = CredentialPool::open(tmp.path());
+        let status = |id: &str| {
+            reloaded
+                .list(Some("custom"))
+                .into_iter()
+                .find(|c| c.id == id)
+                .unwrap()
+                .status
+        };
+        assert_eq!(status("dead"), CredStatus::Dead);
+        assert_eq!(status("a"), CredStatus::Exhausted);
+        assert_eq!(status("b"), CredStatus::Exhausted);
+    }
+
+    #[tokio::test]
+    async fn non_pooled_429_retries_with_backoff_up_to_max_attempts() {
+        let (addr, seen) = spawn_mock(|_, idx| {
+            if idx < 2 {
+                (429, json!({ "error": "slow down" }).to_string())
+            } else {
+                (200, ok_body("finally"))
+            }
+        })
+        .await;
+        let route = route_for(addr, None, "sk-solo");
+        let out =
+            dispatch_completion_with_failover(&TransportRouter::new(), &route, &req(), 3, None)
+                .await
+                .unwrap();
+        assert_eq!(out.content, "finally");
+        assert_eq!(seen.lock().unwrap().len(), 3);
+
+        // max_attempts bounds the retries.
+        let (addr, seen) =
+            spawn_mock(|_, _| (429, json!({ "error": "slow down" }).to_string())).await;
+        let route = route_for(addr, None, "sk-solo");
+        let err =
+            dispatch_completion_with_failover(&TransportRouter::new(), &route, &req(), 2, None)
+                .await
+                .unwrap_err();
+        assert!(matches!(err, ProviderError::RateLimited { .. }));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn anthropic_cache_control_only_when_route_supports_prompt_caching() {
+        let transport = AnthropicMessagesTransport::new();
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let mut route = route_for(addr, None, "k");
+        route.api_mode = ApiMode::AnthropicMessages;
+        let request = LlmRequest {
+            model: "claude".into(),
+            messages: vec![
+                crate::types::ChatMessage::system("sys"),
+                crate::types::ChatMessage::user("hi"),
+            ],
+            tools: vec![crate::types::ToolDefinition {
+                name: "t".into(),
+                description: "d".into(),
+                parameters: json!({ "type": "object" }),
+            }],
+            ..LlmRequest::default()
+        };
+
+        route.supports_prompt_caching = true;
+        let on = transport.build_payload(&route, &request);
+        assert_eq!(on["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(on["tools"][0]["cache_control"]["type"], "ephemeral");
+
+        route.supports_prompt_caching = false;
+        let off = transport.build_payload(&route, &request);
+        assert!(off["system"][0].get("cache_control").is_none());
+        assert!(off["tools"][0].get("cache_control").is_none());
+        assert_eq!(off["system"][0]["text"], "sys");
+    }
 }

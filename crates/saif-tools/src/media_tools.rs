@@ -260,6 +260,69 @@ pub async fn handle_text_to_speech(args: &Value, ctx: &ToolContext) -> Result<St
     .to_string())
 }
 
+/// Strip characters that would break out of a quoted `Content-Disposition` parameter.
+fn sanitize_form_filename(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '"' | '\\' | '\r' | '\n' | '\0' => '_',
+            other => other,
+        })
+        .collect()
+}
+
+fn audio_content_type(filename: &str) -> &'static str {
+    let lower = filename.to_ascii_lowercase();
+    match lower.rsplit('.').next() {
+        Some("mp3") | Some("mpga") | Some("mpeg") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("ogg") | Some("oga") | Some("opus") => "audio/ogg",
+        Some("flac") => "audio/flac",
+        Some("m4a") | Some("mp4") => "audio/mp4",
+        Some("webm") => "audio/webm",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Build a genuine RFC 7578 `multipart/form-data` body: text `fields` first, then one binary
+/// file part. Every part is delimited by `--boundary` with CRLF line endings and the body is
+/// terminated by `--boundary--`.
+pub fn build_multipart_form(
+    boundary: &str,
+    fields: &[(&str, &str)],
+    file_field: &str,
+    filename: &str,
+    file_content_type: &str,
+    file_bytes: &[u8],
+) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::with_capacity(file_bytes.len() + 512);
+    for (name, value) in fields {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!(
+                "Content-Disposition: form-data; name=\"{}\"\r\n\r\n",
+                sanitize_form_filename(name)
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(value.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\n",
+            sanitize_form_filename(file_field),
+            sanitize_form_filename(filename)
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(format!("Content-Type: {file_content_type}\r\n\r\n").as_bytes());
+    body.extend_from_slice(file_bytes);
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
 pub async fn handle_speech_to_text(args: &Value, ctx: &ToolContext) -> Result<String, ToolError> {
     let audio_path = args
         .get("audio_path")
@@ -278,18 +341,38 @@ pub async fn handle_speech_to_text(args: &Value, ctx: &ToolContext) -> Result<St
         .get("api_base_url")
         .and_then(|v| v.as_str())
         .unwrap_or("https://api.openai.com/v1");
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
+    let filename = resolved
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("audio.wav");
+    let model = args
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("whisper-1");
+    let mut fields: Vec<(&str, &str)> = vec![("model", model)];
+    if let Some(lang) = args.get("language").and_then(|v| v.as_str()) {
+        fields.push(("language", lang));
+    }
+    let boundary = format!("saif-stt-{}", uuid::Uuid::new_v4().simple());
+    let form = build_multipart_form(
+        &boundary,
+        &fields,
+        "file",
+        filename,
+        audio_content_type(filename),
+        &raw_bytes,
+    );
     let resp = Client::new()
         .post(format!(
             "{}/audio/transcriptions",
             base.trim_end_matches('/')
         ))
         .bearer_auth(key)
-        .json(&json!({
-            "model": args.get("model").and_then(|v| v.as_str()).unwrap_or("whisper-1"),
-            "audio_base64": b64,
-            "filename": resolved.file_name().and_then(|s| s.to_str()).unwrap_or("audio.wav")
-        }))
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(form)
         .send()
         .await
         .map_err(|e| ToolError::Execution(e.to_string()))?;
@@ -405,4 +488,120 @@ pub async fn handle_video_generate(args: &Value, ctx: &ToolContext) -> Result<St
         )));
     }
     Ok(json!({ "success": true, "result": v }).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::test_ctx_with_env;
+    use saif_config::SaifConfig;
+    use std::sync::{Arc, Mutex};
+    use tempfile::TempDir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+        hay.windows(needle.len()).position(|w| w == needle)
+    }
+
+    #[test]
+    fn multipart_form_matches_rfc7578_wire_format() {
+        let audio = [0u8, 1, 2, 255, b'\r', b'\n', 7];
+        let body = build_multipart_form(
+            "BOUNDARY123",
+            &[("model", "whisper-1"), ("language", "id")],
+            "file",
+            "clip \"x\".wav",
+            "audio/wav",
+            &audio,
+        );
+        let mut expected: Vec<u8> = Vec::new();
+        expected.extend_from_slice(
+            b"--BOUNDARY123\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n",
+        );
+        expected.extend_from_slice(
+            b"--BOUNDARY123\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nid\r\n",
+        );
+        expected.extend_from_slice(
+            b"--BOUNDARY123\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip _x_.wav\"\r\nContent-Type: audio/wav\r\n\r\n",
+        );
+        expected.extend_from_slice(&audio);
+        expected.extend_from_slice(b"\r\n--BOUNDARY123--\r\n");
+        assert_eq!(body, expected);
+        assert!(find(&body, b"audio_base64").is_none());
+    }
+
+    #[test]
+    fn audio_content_types_cover_common_extensions() {
+        assert_eq!(audio_content_type("a.MP3"), "audio/mpeg");
+        assert_eq!(audio_content_type("a.wav"), "audio/wav");
+        assert_eq!(audio_content_type("a.bin"), "application/octet-stream");
+    }
+
+    #[tokio::test]
+    async fn speech_to_text_posts_real_multipart_to_transcriptions_endpoint() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap = Arc::clone(&captured);
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(h) = find(&buf, b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..h]).to_ascii_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= h + 4 + len {
+                        break;
+                    }
+                }
+            }
+            *cap.lock().unwrap() = buf;
+            let body = r#"{"text":"hello transcript"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let ctx = test_ctx_with_env(
+            tmp.path(),
+            false,
+            SaifConfig::default(),
+            "OPENAI_API_KEY=sk-test-stt-key-0000\n",
+        );
+        fs::write(ctx.cwd.join("clip.wav"), b"RIFFfakewavdata").unwrap();
+        let out = handle_speech_to_text(
+            &json!({ "audio_path": "clip.wav", "api_base_url": format!("http://{addr}/v1") }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("hello transcript"), "{out}");
+
+        let raw = captured.lock().unwrap().clone();
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let lower = text.to_ascii_lowercase();
+        assert!(text.starts_with("POST /v1/audio/transcriptions"), "{text}");
+        assert!(lower.contains("content-type: multipart/form-data; boundary=saif-stt-"));
+        assert!(lower.contains("authorization: bearer sk-test-stt-key-0000"));
+        assert!(text.contains("Content-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1"));
+        assert!(text.contains("name=\"file\"; filename=\"clip.wav\""));
+        assert!(text.contains("RIFFfakewavdata"));
+        assert!(!text.contains("audio_base64"));
+    }
 }
