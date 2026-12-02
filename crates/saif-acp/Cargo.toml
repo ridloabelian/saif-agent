@@ -12,3 +12,10 @@ serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+saif-config = { path = "../saif-config" }
+saif-plugins = { path = "../saif-plugins" }
+saif-tools = { path = "../saif-tools" }
+axum.workspace = true
+tempfile.workspace = true

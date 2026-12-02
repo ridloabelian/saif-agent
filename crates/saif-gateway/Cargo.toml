@@ -9,6 +9,7 @@ saif-config = { path = "../saif-config" }
 saif-core = { path = "../saif-core" }
 saif-persistence = { path = "../saif-persistence" }
 axum.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -18,3 +19,8 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+saif-plugins = { path = "../saif-plugins" }
+saif-tools = { path = "../saif-tools" }
+tempfile.workspace = true

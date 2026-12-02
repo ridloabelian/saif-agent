@@ -256,8 +256,9 @@ impl TelegramAdapter {
                 "Session: {} | active={} | queued={}",
                 g.effective_session_id(session_key),
                 g.is_active(session_key),
-                g.queue_len(session_key)
+                g.queued_len(session_key)
             ),
+            ControlCommand::Queue => format!("Queued messages: {}", g.queued_len(session_key)),
             other => format!("Control acknowledged: {other:?}"),
         }
     }
@@ -396,5 +397,30 @@ async fn send_or_edit_msg(
                 .map_err(|e| e.to_string())?;
             Ok(Some(message_id))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handle_control_queue_reports_pending_length() {
+        let adapter = TelegramAdapter::new("t".into(), "default".into(), true, vec![]);
+        let key = "agent:default:telegram:42";
+        {
+            let mut g = adapter.guard.lock().unwrap();
+            g.mark_active(key);
+            g.admit(key, "one");
+            g.admit(key, "two");
+            g.admit(key, "three");
+        }
+        assert_eq!(
+            adapter.handle_control(key, ControlCommand::Queue, "/queue"),
+            "Queued messages: 3"
+        );
+        let status = adapter.handle_control(key, ControlCommand::Status, "/status");
+        assert!(status.contains("queued=3"), "{status}");
+        assert!(adapter.is_authorized("anyone"));
     }
 }

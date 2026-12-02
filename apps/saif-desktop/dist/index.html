@@ -41,15 +41,16 @@
 <body>
   <div class="card">
     <h1>Saif Agent Desktop</h1>
-    <p id="status">Connecting to local runtime at <code>127.0.0.1:8788</code>...</p>
-    <a class="btn" href="http://127.0.0.1:8788/">Open Dashboard</a>
+    <p id="status">Connecting to local runtime at <code>127.0.0.1:8787</code>...</p>
+    <a class="btn" href="http://127.0.0.1:8787/?token=desktop-local">Open Dashboard</a>
   </div>
   <script>
-    const target = "http://127.0.0.1:8788/";
+    const base = "http://127.0.0.1:8787";
+    const target = base + "/?token=desktop-local";
     async function waitForBackend() {
       try {
-        const res = await fetch(target + "api/status", { mode: "no-cors" });
-        if (res) {
+        const res = await fetch(base + "/health");
+        if (res.ok) {
           window.location.replace(target);
           return;
         }
