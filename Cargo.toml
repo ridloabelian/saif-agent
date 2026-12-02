@@ -24,7 +24,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 license = "MIT"
 authors = ["Ridlo Abelian"]
@@ -59,7 +59,7 @@ tar = "0.4"
 tempfile = "3.14"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["full"] }
-tokio-tungstenite = "0.29"
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 tokio-util = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -16,8 +16,9 @@ pub use discord::{
     DISCORD_DEFAULT_INTENTS,
 };
 pub use guards::{
-    extract_approval_request_id, extract_steer_text, ActiveTurnHandle, ApprovalControlCallback,
-    ApprovalHooks, ApprovalNotifierCallback, BusyDecision, BusyMessageGuard, ControlCommand,
+    extract_approval_request_id, extract_steer_text, format_approval_prompt,
+    register_approval_notifier, ActiveTurnHandle, ApprovalControlCallback, ApprovalHooks,
+    ApprovalNotifierCallback, BusyDecision, BusyMessageGuard, ControlCommand,
 };
 pub use identity::{resolve_identity, RoutingIdentity};
 pub use multiplex::{

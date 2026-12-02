@@ -1,11 +1,11 @@
 use crate::guards::{
-    execute_control_command, ApprovalControlCallback, ApprovalHooks, ApprovalNotifierCallback,
-    BusyDecision, BusyMessageGuard,
+    execute_control_command, register_approval_notifier, ApprovalControlCallback, ApprovalHooks,
+    ApprovalNotifierCallback, BusyDecision, BusyMessageGuard,
 };
 use crate::identity::{resolve_identity, RoutingIdentity};
 use crate::platforms::{
     build_outbound_request, builtin_platform_specs, chunk_for_platform, get_platform_spec,
-    parse_inbound_webhook,
+    parse_inbound_webhook, OutboundHttpSpec,
 };
 use crate::streaming::{DeliveryAction, StreamDraftController};
 use reqwest::Client;
@@ -239,54 +239,50 @@ impl GatewayMultiplexer {
                 guard.effective_session_id(&identity.session_key)
             };
 
-            let _approval_guard =
-                self.approval_hooks
-                    .on_register_notifier
-                    .as_ref()
-                    .and_then(|register| {
-                        let secrets = slot.profile.secrets.clone();
-                        let platform = ev.platform.clone();
-                        let chat_id = ev.chat_id.clone();
-                        let override_url = override_url.clone();
-                        register(
-                            Some(slot.profile.home_dir.as_path()),
-                            &active_sid,
-                            Arc::new(move |notice: String| {
-                                if should_deliver {
-                                    let secrets = secrets.clone();
-                                    let platform = platform.clone();
-                                    let chat_id = chat_id.clone();
-                                    let override_url = override_url.clone();
-                                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                                        handle.spawn(async move {
-                                            let action =
-                                                DeliveryAction::InterimSend { text: notice };
-                                            if let Ok(mut spec) = build_outbound_request(
-                                                &platform, &secrets, &chat_id, &action,
-                                            ) {
-                                                if let Some(u) = override_url {
-                                                    spec.url = u;
-                                                }
-                                                let client = Client::new();
-                                                let mut req =
-                                                    client.post(&spec.url).json(&spec.body);
-                                                for (k, v) in spec.headers {
-                                                    req = req.header(&k, v);
-                                                }
-                                                let _ = req.send().await;
-                                            }
-                                        });
+            let _approval_guard = register_approval_notifier(
+                &self.approval_hooks,
+                Some(slot.profile.home_dir.as_path()),
+                &active_sid,
+                {
+                    let secrets = slot.profile.secrets.clone();
+                    let platform = ev.platform.clone();
+                    let chat_id = ev.chat_id.clone();
+                    let override_url = override_url.clone();
+                    Arc::new(move |notice: String| {
+                        if should_deliver {
+                            let secrets = secrets.clone();
+                            let platform = platform.clone();
+                            let chat_id = chat_id.clone();
+                            let override_url = override_url.clone();
+                            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                                handle.spawn(async move {
+                                    let action = DeliveryAction::InterimSend { text: notice };
+                                    if let Some(spec) = resolve_outbound_spec(
+                                        &platform,
+                                        &secrets,
+                                        &chat_id,
+                                        &action,
+                                        override_url.as_deref(),
+                                    ) {
+                                        let client = Client::new();
+                                        let mut req = client.post(&spec.url).json(&spec.body);
+                                        for (k, v) in spec.headers {
+                                            req = req.header(&k, v);
+                                        }
+                                        let _ = req.send().await;
                                     }
-                                } else {
-                                    tracing::info!(
-                                        platform = %platform,
-                                        chat_id = %chat_id,
-                                        "Approval prompt notification: {notice}"
-                                    );
-                                }
-                            }),
-                        )
-                    });
+                                });
+                            }
+                        } else {
+                            tracing::info!(
+                                platform = %platform,
+                                chat_id = %chat_id,
+                                "Approval prompt notification: {notice}"
+                            );
+                        }
+                    })
+                },
+            );
 
             let scope = Arc::clone(&slot.profile);
             let agent = slot.agent.clone();
@@ -335,12 +331,13 @@ impl GatewayMultiplexer {
 
         let mut outbound_dispatched = false;
         if should_deliver {
-            if let Ok(mut spec) =
-                build_outbound_request(&ev.platform, &slot.profile.secrets, &ev.chat_id, &action)
-            {
-                if let Some(u) = override_url {
-                    spec.url = u;
-                }
+            if let Some(spec) = resolve_outbound_spec(
+                &ev.platform,
+                &slot.profile.secrets,
+                &ev.chat_id,
+                &action,
+                override_url.as_deref(),
+            ) {
                 let client = Client::new();
                 let mut req = client.post(&spec.url).json(&spec.body);
                 for (k, v) in spec.headers {
@@ -366,6 +363,36 @@ impl GatewayMultiplexer {
             delivery_action_kind: action_kind,
             outbound_dispatched,
         })
+    }
+}
+
+fn resolve_outbound_spec(
+    platform: &str,
+    secrets: &saif_config::SecretScope,
+    chat_id: &str,
+    action: &DeliveryAction,
+    override_url: Option<&str>,
+) -> Option<OutboundHttpSpec> {
+    match build_outbound_request(platform, secrets, chat_id, action) {
+        Ok(mut spec) => {
+            if let Some(u) = override_url {
+                spec.url = u.to_string();
+            }
+            Some(spec)
+        }
+        Err(_) => override_url.map(|u| {
+            let text = match action {
+                DeliveryAction::SendMessage { text }
+                | DeliveryAction::InterimSend { text }
+                | DeliveryAction::EditMessage { text, .. }
+                | DeliveryAction::UpdateStream { frame: text, .. } => text.clone(),
+            };
+            OutboundHttpSpec {
+                url: u.to_string(),
+                headers: BTreeMap::new(),
+                body: serde_json::json!({ "chat_id": chat_id, "text": text }),
+            }
+        }),
     }
 }
 

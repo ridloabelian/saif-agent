@@ -2,9 +2,9 @@
   "schema_version": 1,
   "upstream_repo": "https://github.com/NousResearch/hermes-agent.git",
   "tracked_branch": "main",
-  "synced_commit": "2a99d9c5d74357b4085048b92a92abb23fc2a48e",
-  "synced_at": "2026-12-02T03:36:21.862817959+00:00",
-  "synced_subject": "fix(credential-pool): a rotation onto an expired Anthropic or plugin login no longer holds the pool lock across a POST",
+  "synced_commit": "dad1bda14774da769012b1ca5c548d6a6cd7f66b",
+  "synced_at": "2026-12-02T07:41:19.464987330+00:00",
+  "synced_subject": "fix(profiles): clone-all no longer re-creates excluded root junctions on Windows",
   "ignore_globs": [
     "plugin-catalog/**",
     "contributors/**",
@@ -51,7 +51,8 @@
     "AGENTS.md",
     "**/AGENTS.md",
     "lefthook.yml",
-    "*.example"
+    "*.example",
+    "justfile"
   ],
   "runtime_specific_prefixes": [
     "hermes_cli/hermes_bootstrap",
@@ -68,6 +69,12 @@
     "web/package",
     "apps/desktop/package",
     "apps/desktop/electron",
+    "apps/desktop/src/",
+    "apps/desktop/public/",
+    "apps/desktop/index.html",
+    "apps/desktop/vite",
+    "apps/desktop/tsconfig",
+    "apps/desktop/tailwind",
     "apps/shared/",
     "hermes_cli/runtime_state.py",
     "hermes_bootstrap.py",

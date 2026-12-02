@@ -1,4 +1,7 @@
-use crate::guards::{execute_control_command, ApprovalHooks, BusyDecision, BusyMessageGuard};
+use crate::guards::{
+    execute_control_command, register_approval_notifier, ApprovalHooks, BusyDecision,
+    BusyMessageGuard,
+};
 use crate::identity::RoutingIdentity;
 use crate::platforms::chunk_for_platform;
 use crate::streaming::{DeliveryAction, StreamDraftController};
@@ -406,19 +409,14 @@ async fn run_single_live_turn(
 ) {
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
     let (notice_tx, mut notice_rx) = mpsc::unbounded_channel::<String>();
-    let _approval_guard = approval_hooks
-        .on_register_notifier
-        .as_ref()
-        .and_then(|register| {
-            let tx = notice_tx.clone();
-            register(
-                home_dir,
-                session_id,
-                Arc::new(move |msg: String| {
-                    let _ = tx.send(msg);
-                }),
-            )
-        });
+    let _approval_guard = register_approval_notifier(
+        approval_hooks,
+        home_dir,
+        session_id,
+        Arc::new(move |msg: String| {
+            let _ = notice_tx.send(msg);
+        }),
+    );
 
     let opts = TurnOptions {
         session_id: Some(session_id.to_string()),
@@ -431,6 +429,8 @@ async fn run_single_live_turn(
     let mut last_flush = Instant::now();
     let mut last_flushed_len = 0usize;
     let mut has_draft_msg = false;
+    let mut ev_closed = false;
+    let mut notice_closed = false;
 
     let reply_text = {
         let turn_fut =
@@ -450,37 +450,44 @@ async fn run_single_live_turn(
                         Err(e) => format!("Error: {e}"),
                     };
                 }
-                maybe_ev = ev_rx.recv() => {
-                    if let Some(AgentEvent::ContentDelta(d)) = maybe_ev {
-                        let _ = stream.push_delta(&d);
-                        let frame_len = stream.cumulative_frame().len();
-                        let should_flush = frame_len > 0 && (!has_draft_msg
-                            || (frame_len - last_flushed_len >= 24 && last_flush.elapsed() >= Duration::from_millis(250)));
-                        if should_flush {
-                            let frame = stream.cumulative_frame().to_string();
-                            if !has_draft_msg {
-                                if let Ok(Some(mid)) = transport
-                                    .deliver(DeliveryAction::InterimSend { text: frame })
-                                    .await
-                                {
-                                    stream.set_message_id(mid);
-                                    has_draft_msg = true;
+                maybe_ev = ev_rx.recv(), if !ev_closed => {
+                    match maybe_ev {
+                        Some(AgentEvent::ContentDelta(d)) => {
+                            let _ = stream.push_delta(&d);
+                            let frame_len = stream.cumulative_frame().len();
+                            let should_flush = frame_len > 0 && (!has_draft_msg
+                                || (frame_len - last_flushed_len >= 24 && last_flush.elapsed() >= Duration::from_millis(250)));
+                            if should_flush {
+                                let frame = stream.cumulative_frame().to_string();
+                                if !has_draft_msg {
+                                    if let Ok(Some(mid)) = transport
+                                        .deliver(DeliveryAction::InterimSend { text: frame })
+                                        .await
+                                    {
+                                        stream.set_message_id(mid);
+                                        has_draft_msg = true;
+                                    }
+                                } else if let Some(action) = stream.push_snapshot(&frame).ok().flatten() {
+                                    let _ = transport.deliver(action).await;
                                 }
-                            } else if let Some(action) = stream.push_snapshot(&frame).ok().flatten() {
-                                let _ = transport.deliver(action).await;
+                                last_flush = Instant::now();
+                                last_flushed_len = frame_len;
                             }
-                            last_flush = Instant::now();
-                            last_flushed_len = frame_len;
                         }
+                        Some(_) => {}
+                        None => ev_closed = true,
                     }
                 }
-                maybe_notice = notice_rx.recv() => {
-                    if let Some(notice) = maybe_notice {
-                        for chunk in chunk_for_platform(&notice, transport.max_chars()) {
-                            let _ = transport
-                                .deliver(DeliveryAction::InterimSend { text: chunk })
-                                .await;
+                maybe_notice = notice_rx.recv(), if !notice_closed => {
+                    match maybe_notice {
+                        Some(notice) => {
+                            for chunk in chunk_for_platform(&notice, transport.max_chars()) {
+                                let _ = transport
+                                    .deliver(DeliveryAction::InterimSend { text: chunk })
+                                    .await;
+                            }
                         }
+                        None => notice_closed = true,
                     }
                 }
             }

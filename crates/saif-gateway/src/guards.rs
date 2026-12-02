@@ -33,6 +33,34 @@ impl std::fmt::Debug for ApprovalHooks {
     }
 }
 
+/// Format a chat-ready interactive approval prompt for a pending dangerous command.
+pub fn format_approval_prompt(info: &saif_config::PendingApprovalInfo) -> String {
+    format!(
+        "⚠️ Approval required [{}]: {} ({})\nReply /approve {} or /deny {}",
+        info.id, info.command, info.reason, info.id, info.id
+    )
+}
+
+/// Register the active turn's session approval notifier via custom `ApprovalHooks` or
+/// `ApprovalBroker::global()` when `home_dir` is available.
+pub fn register_approval_notifier(
+    hooks: &ApprovalHooks,
+    home_dir: Option<&Path>,
+    session_id: &str,
+    send_notice: Arc<dyn Fn(String) + Send + Sync>,
+) -> Option<Box<dyn Send + Sync>> {
+    if let Some(register) = &hooks.on_register_notifier {
+        return register(home_dir, session_id, send_notice);
+    }
+    let home = home_dir?;
+    let guard = saif_config::ApprovalBroker::global().register_session_notifier(
+        home,
+        session_id,
+        Arc::new(move |info| send_notice(format_approval_prompt(&info))),
+    );
+    Some(Box::new(guard))
+}
+
 /// Extract an optional request ID from `/approve <id>` or `/deny <id>`.
 pub fn extract_approval_request_id(text: &str) -> Option<&str> {
     let mut parts = text.split_whitespace();
@@ -105,6 +133,22 @@ pub fn execute_control_command(
     let req_id = extract_approval_request_id(raw_text);
     if let Some(cb) = &approval_hooks.on_control {
         return cb(home_dir, &reply_or_sid, approved, req_id);
+    }
+
+    if let Some(home) = home_dir {
+        if let Some(info) = saif_config::ApprovalBroker::global().resolve(
+            home,
+            Some(&reply_or_sid),
+            req_id,
+            approved,
+        ) {
+            let verb = if approved { "Approved" } else { "Denied" };
+            return format!("{verb} {} ({}).", info.id, info.command);
+        }
+        return match req_id {
+            Some(id) => format!("No pending approval '{id}' found for session {reply_or_sid}."),
+            None => format!("No pending approval found for session {reply_or_sid}."),
+        };
     }
 
     let verb = if approved { "approve" } else { "deny" };

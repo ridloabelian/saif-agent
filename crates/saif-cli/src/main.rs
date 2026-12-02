@@ -9,7 +9,8 @@ use saif_core::{run_batch_dataset, AgentRunner, TurnOptions};
 use saif_cron::{CronScheduler, CronStore};
 use saif_gateway::{
     build_gateway_router, builtin_platform_specs, converge_multiplex_migration,
-    render_service_unit, GatewayHttpState, GatewayMultiplexer, ServiceKind, TelegramAdapter,
+    render_service_unit, DiscordGatewayAdapter, GatewayHttpState, GatewayMultiplexer, ServiceKind,
+    SlackSocketAdapter, TelegramAdapter,
 };
 use saif_persistence::{KanbanStore, PersistenceStore, SqliteStore, TaskStatus};
 use saif_platform::{ExecutableResolver, HostFacts};
@@ -17,8 +18,8 @@ use saif_plugins::PluginManager;
 use saif_providers::{builtin_providers, ChatMessage, CredentialPool, PoolStrategy};
 use saif_skills::{Curator, SkillStore};
 use saif_tools::{
-    register_all_builtin_tools, register_trusted_mcp_tools, McpServerConfig, McpTrustStore,
-    ProcessRegistry, TodoStore, ToolRegistry,
+    register_all_builtin_tools, register_trusted_mcp_entries, McpTrustStore, ProcessRegistry,
+    TodoStore, ToolRegistry,
 };
 use saif_tui::{run_tui, run_tui_gateway};
 use saif_web::{run_web_server, WebState};
@@ -415,17 +416,14 @@ async fn build_runtime(profile_name: Option<&str>) -> anyhow::Result<RuntimeBund
         .build_child_env(&profile.home_dir, &cfg.terminal.env_passthrough);
     if !cfg.mcp_servers.is_empty() {
         let trust = McpTrustStore::new(&profile.home_dir);
-        let servers: Vec<McpServerConfig> = cfg
-            .mcp_servers
-            .iter()
-            .map(|(name, entry)| McpServerConfig {
-                name: name.clone(),
-                command: entry.command.clone(),
-                args: entry.args.clone(),
-                env: entry.env.clone(),
-            })
-            .collect();
-        let _ = register_trusted_mcp_tools(&registry, &servers, &trust, &child_env).await;
+        let _ = register_trusted_mcp_entries(
+            &registry,
+            &cfg.mcp_servers,
+            &trust,
+            &child_env,
+            cfg.security.allow_private_urls,
+        )
+        .await;
     }
 
     let hooks = PluginManager::new(profile.plugins_dir(), &cfg.plugins.disabled)
@@ -857,18 +855,84 @@ async fn main() -> anyhow::Result<()> {
                 let mux_arc = Arc::new(mux);
 
                 for slot in mux_arc.slots() {
-                    if let Some(tg_token) = slot.profile.secrets.get_secret("TELEGRAM_BOT_TOKEN") {
+                    if let Some(tg_token) = slot
+                        .profile
+                        .secrets
+                        .get_secret("TELEGRAM_BOT_TOKEN")
+                        .filter(|t| !t.trim().is_empty())
+                    {
                         let allow_all = slot.config.gateway.allow_all_users;
                         let allowed_users = slot.config.gateway.allowed_users.clone();
                         let tg_agent = slot.agent.clone();
                         let tg_cwd = rt.cwd.clone();
                         let pname = slot.profile.profile_name.clone();
+                        let home_dir = slot.profile.home_dir.clone();
                         let scope = Arc::clone(&slot.profile);
                         tokio::spawn(async move {
                             ProfileScope::run_scoped(scope, async move {
                                 let mut adapter =
-                                    TelegramAdapter::new(tg_token, pname, allow_all, allowed_users);
+                                    TelegramAdapter::new(tg_token, pname, allow_all, allowed_users)
+                                        .with_home_dir(home_dir);
                                 let _ = adapter.run_polling(tg_agent, tg_cwd).await;
+                            })
+                            .await;
+                        });
+                    }
+                    if let Some(discord_token) = slot
+                        .profile
+                        .secrets
+                        .get_secret("DISCORD_BOT_TOKEN")
+                        .filter(|t| !t.trim().is_empty())
+                    {
+                        let allow_all = slot.config.gateway.allow_all_users;
+                        let allowed_users = slot.config.gateway.allowed_users.clone();
+                        let dc_agent = slot.agent.clone();
+                        let dc_cwd = rt.cwd.clone();
+                        let pname = slot.profile.profile_name.clone();
+                        let home_dir = slot.profile.home_dir.clone();
+                        let scope = Arc::clone(&slot.profile);
+                        tokio::spawn(async move {
+                            ProfileScope::run_scoped(scope, async move {
+                                let mut adapter = DiscordGatewayAdapter::new(
+                                    discord_token,
+                                    pname,
+                                    allow_all,
+                                    allowed_users,
+                                )
+                                .with_home_dir(home_dir);
+                                let _ = adapter.run_polling(dc_agent, dc_cwd).await;
+                            })
+                            .await;
+                        });
+                    }
+                    if let (Some(slack_app_token), Some(slack_bot_token)) = (
+                        slot.profile
+                            .secrets
+                            .get_secret("SLACK_APP_TOKEN")
+                            .filter(|t| !t.trim().is_empty()),
+                        slot.profile
+                            .secrets
+                            .get_secret("SLACK_BOT_TOKEN")
+                            .filter(|t| !t.trim().is_empty()),
+                    ) {
+                        let allow_all = slot.config.gateway.allow_all_users;
+                        let allowed_users = slot.config.gateway.allowed_users.clone();
+                        let sl_agent = slot.agent.clone();
+                        let sl_cwd = rt.cwd.clone();
+                        let pname = slot.profile.profile_name.clone();
+                        let home_dir = slot.profile.home_dir.clone();
+                        let scope = Arc::clone(&slot.profile);
+                        tokio::spawn(async move {
+                            ProfileScope::run_scoped(scope, async move {
+                                let mut adapter = SlackSocketAdapter::new(
+                                    slack_app_token,
+                                    slack_bot_token,
+                                    pname,
+                                    allow_all,
+                                    allowed_users,
+                                )
+                                .with_home_dir(home_dir);
+                                let _ = adapter.run_polling(sl_agent, sl_cwd).await;
                             })
                             .await;
                         });
@@ -954,11 +1018,13 @@ async fn main() -> anyhow::Result<()> {
             match action {
                 McpAction::List => {
                     for (name, entry) in &rt.cfg.mcp_servers {
-                        println!(
-                            "{name}\t{}\ttrusted={}",
-                            entry.command,
-                            store.is_trusted(name)
-                        );
+                        let target = entry
+                            .url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|u| !u.is_empty())
+                            .unwrap_or(&entry.command);
+                        println!("{name}\t{target}\ttrusted={}", store.is_trusted(name));
                     }
                 }
                 McpAction::Trust { server_name } => {

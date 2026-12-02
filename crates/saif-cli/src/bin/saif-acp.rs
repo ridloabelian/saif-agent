@@ -5,8 +5,8 @@ use saif_core::AgentRunner;
 use saif_persistence::SqliteStore;
 use saif_plugins::PluginManager;
 use saif_tools::{
-    register_all_builtin_tools, register_trusted_mcp_tools, McpServerConfig, McpTrustStore,
-    ProcessRegistry, TodoStore, ToolRegistry,
+    register_all_builtin_tools, register_trusted_mcp_entries, McpTrustStore, ProcessRegistry,
+    TodoStore, ToolRegistry,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -49,17 +49,14 @@ async fn main() -> anyhow::Result<()> {
         .build_child_env(&profile.home_dir, &cfg.terminal.env_passthrough);
     if !cfg.mcp_servers.is_empty() {
         let trust = McpTrustStore::new(&profile.home_dir);
-        let servers: Vec<McpServerConfig> = cfg
-            .mcp_servers
-            .iter()
-            .map(|(name, entry)| McpServerConfig {
-                name: name.clone(),
-                command: entry.command.clone(),
-                args: entry.args.clone(),
-                env: entry.env.clone(),
-            })
-            .collect();
-        let _ = register_trusted_mcp_tools(&registry, &servers, &trust, &child_env).await;
+        let _ = register_trusted_mcp_entries(
+            &registry,
+            &cfg.mcp_servers,
+            &trust,
+            &child_env,
+            cfg.security.allow_private_urls,
+        )
+        .await;
     }
 
     let hooks = PluginManager::new(profile.plugins_dir(), &cfg.plugins.disabled)

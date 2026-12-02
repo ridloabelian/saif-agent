@@ -37,8 +37,8 @@
         <strong>Saif Agent (<code>saif-agent</code>)</strong> is an independent <strong>100% pure-Rust autonomous self-improving AI agent</strong> engineered for single-binary speed, deterministic memory safety, and zero interpreter overhead — while preserving seamless compatibility with the Hermes agent ecosystem (<code>~/.saif</code>, <code>saif migrate --from-hermes</code>, skills, and multi-profile isolation).
       </p>
       <ul>
-        <li><strong>Single Static Binaries</strong> — Compiles cleanly to <code>saif</code> (<code>14 MB</code>) and <code>saif-acp</code> (<code>11 MB</code>) with bundled SQLite FTS5, <code>rustls</code> TLS, and an embedded <code>224 KB</code> WASM dashboard.</li>
-        <li><strong>Verified Behavioral Parity</strong> — Tested against <strong>130 golden oracle vectors</strong> across 10 <code>.jsonl</code> suites and <strong>174 automated E2E &amp; unit tests</strong> with zero compiler warnings.</li>
+        <li><strong>Single Static Binaries</strong> — Compiles cleanly to <code>saif</code> (<code>16 MB</code>) and <code>saif-acp</code> (<code>11 MB</code>) with bundled SQLite FTS5, <code>rustls</code> TLS, and an embedded <code>228 KB</code> WASM dashboard.</li>
+        <li><strong>Verified Behavioral Parity</strong> — Tested against <strong>130 golden oracle vectors</strong> across 10 <code>.jsonl</code> suites and <strong>204 automated E2E &amp; unit tests</strong> with zero compiler warnings.</li>
         <li><strong>Continuous Upstream Tracking</strong> — Classifies upstream diffs automatically via <code>conformance/UPSTREAM_LOCK.json</code> and <code>saif upstream diff --port-only</code>.</li>
       </ul>
     </td>
@@ -105,11 +105,11 @@ Measured directly on this repository's release builds (`--version` median across
     </td>
     <td width="33%" valign="top">
       <h4>💬 30 Messaging Gateways</h4>
-      <p>Unified <code>GatewayMultiplexer</code> supporting Telegram draft streaming, Discord, Slack, WhatsApp, Matrix, Signal, Feishu, Email, OpenAI-compat HTTP server, outbound webhooks, plus dual busy guards (<code>/stop</code>, <code>/steer</code>, <code>/new</code>).</p>
+      <p>Unified <code>GatewayMultiplexer</code> supporting live Telegram draft streaming, Discord Gateway v10 WebSocket, Slack Socket Mode, WhatsApp Cloud (HMAC-SHA256 webhooks + Graph API v21.0), Matrix, Signal, Feishu, Email, OpenAI-compat HTTP server, outbound webhooks, plus dual busy guards (<code>/stop</code>, <code>/steer</code>, <code>/new</code>, <code>/approve</code>, <code>/deny</code>).</p>
     </td>
     <td width="33%" valign="top">
       <h4>🧰 Sandboxed Tools, CDP &amp; MCP</h4>
-      <p>Local, Docker, SSH, Modal, Daytona, and Vercel execution backends, 9-strategy <code>fuzzy_match</code>, V4A patches, BM25 <code>tool_search</code>, WebSocket CDP browser vault + redaction, RPC <code>execute_code</code>, and trusted MCP tools.</p>
+      <p>Local, Docker, SSH, Modal, Daytona, and Vercel execution backends, 9-strategy <code>fuzzy_match</code>, V4A patches, BM25 <code>tool_search</code>, WebSocket CDP browser vault + redaction, RPC <code>execute_code</code>, persistent stdio &amp; Streamable HTTP MCP servers, and interactive <code>ApprovalBroker</code> terminal guards.</p>
     </td>
   </tr>
   <tr>
@@ -122,7 +122,7 @@ Measured directly on this repository's release builds (`--version` median across
       <p>Crash-safe SQLite session hydration, durable 2-tier context compaction across restarts, cross-profile CAS-claimed <code>kanban.db</code> dependency queues, and scheduled cron execution.</p>
     </td>
     <td width="33%" valign="top">
-      <h4>🖥️ TUI, 224 KB WASM Web UI &amp; Desktop</h4>
+      <h4>🖥️ TUI, 228 KB WASM Web UI &amp; Desktop</h4>
       <p>Zero-JS-framework <code>ratatui</code> TUI, <code>axum</code> WebSocket dashboard with embedded <code>wasm32-unknown-unknown</code> terminal UI (<code>saif_web_ui.wasm</code>), native <code>saif-acp</code> editor server, and Tauri v2 desktop shell.</p>
     </td>
   </tr>
@@ -201,15 +201,15 @@ saif migrate --from-hermes --dry-run
 | `saif-skills` | `SKILL.md` frontmatter parser, 60-char index rule, `scan_for_threats` injection scanner, `.usage.json`, `Curator` |
 | `saif-cron` | Natural/cron5/ISO schedule parser, catch-up grace window, `advance_before_dispatch`, `.tick.lock`, live execution + 600s watchdog |
 | `saif-plugins` | `plugin.yaml` loader, SHA-40 catalog &amp; `removed.yaml` enforcer, `HookRegistry` + `PluginHookBridge`, stdio `PluginHostClient` |
-| `saif-tools` | `ToolRegistry`, BM25 `tool_search`, `delegate_task`, 9-strategy `fuzzy_match`, V4A `patch_parser`, Local/Docker/SSH/Modal/Daytona/Vercel envs, WebSocket CDP + `BrowserVault` + redaction, `execute_code` loopback RPC kernel, trusted MCP tool registration, `computer_use`, TTS/STT/Image/Video media tools |
+| `saif-tools` | `ToolRegistry`, BM25 `tool_search`, `delegate_task`, 9-strategy `fuzzy_match`, V4A `patch_parser`, Local/Docker/SSH/Modal/Daytona/Vercel envs, WebSocket CDP + `BrowserVault` + redaction, `execute_code` loopback RPC kernel, persistent stdio &amp; Streamable HTTP MCP pooling, interactive `ApprovalBroker` terminal guard, `computer_use`, TTS/STT/Image/Video media tools |
 | `saif-core` | `PromptBuilder` (byte-stable prefix), `ContextCompressor`, `AgentRunner` (SQLite session hydration, durable compaction, cancel-safe `/stop` &amp; `/steer`, `delegate_task`, `KanbanStore`), parallel ShareGPT `--resume` `batch` runner |
 | `saif-rpc-contract` | Shared WASM-compatible JSON-RPC 2.0 &amp; dashboard view types |
-| `saif-tui` | Native `ratatui` + `crossterm` TUI (`saif --tui`) + stdio `tui-gateway` |
-| `saif-gateway` | `RoutingIdentity`, dual busy guard (`/stop`/`/steer`/queue drain), 4-invariant progressive `StreamDraftController`, `30` platform specs, `GatewayMultiplexer` + outbound webhooks, systemd/launchd/Windows service units |
-| `saif-web` | `axum` REST/WS (real-time streaming + `turn.cancel`, CSP, 404 fallback, `/assets/saif_web_ui.wasm`) + POSIX PTY bridge + multi-tab pure-Rust/WASM dashboard host |
+| `saif-tui` | Native `ratatui` + `crossterm` TUI (`saif --tui`) + stdio `tui-gateway` with interactive `/approve` &amp; `/deny` prompts |
+| `saif-gateway` | `RoutingIdentity`, dual busy guard (`/stop`/`/steer`/`/approve`/`/deny`/queue drain), 4-invariant progressive `StreamDraftController`, `30` platform specs, live Discord Gateway WS + Slack Socket Mode + WhatsApp Cloud HMAC/Graph API v21.0, `GatewayMultiplexer`, systemd/launchd/Windows service units |
+| `saif-web` | `axum` REST/WS (real-time streaming, `approval.required`/`approval.resolve`, `turn.cancel`, CSP, 404 fallback, `/assets/saif_web_ui.wasm`) + POSIX PTY bridge + multi-tab pure-Rust/WASM dashboard host |
 | `saif-acp` | Native Agent Client Protocol stdio server (`saif-acp`) |
 | `saif-cli` | Unified `saif` CLI &amp; REPL binary (`auth`, `batch`, `gateway`, `profile`, `cron`, `kanban`, `migrate`, `dashboard`, `serve`, `upstream`) |
-| `saif-conformance` | `120` golden oracle cases (`conformance/cases/*.jsonl`) + Waves 1–6 &amp; Phases 1–7 runtime E2E suites |
+| `saif-conformance` | `130` golden oracle cases (`conformance/cases/*.jsonl`) + Waves 1–6, Phases 1–7, &amp; `v0.1.3` runtime E2E suites |
 | `apps/saif-web-ui` | Pure-Rust `wasm32-unknown-unknown` UI crate with linear-memory FFI (`saif_ui_feed_pty`, `saif_ui_apply_event`), `TerminalScreenBuffer` &amp; `\x1b[RESIZE:<cols>;<rows>]` control frames |
 | `apps/saif-desktop` | Pure-Rust Tauri v2 Desktop shell (`build.rs`, `ServeSidecarConfig`, detached `gateway run`, SHA-256 updater check) |
 
