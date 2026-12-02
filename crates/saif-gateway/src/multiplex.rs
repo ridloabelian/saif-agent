@@ -1,4 +1,7 @@
-use crate::guards::{extract_steer_text, BusyDecision, BusyMessageGuard, ControlCommand};
+use crate::guards::{
+    execute_control_command, ApprovalControlCallback, ApprovalHooks, ApprovalNotifierCallback,
+    BusyDecision, BusyMessageGuard,
+};
 use crate::identity::{resolve_identity, RoutingIdentity};
 use crate::platforms::{
     build_outbound_request, builtin_platform_specs, chunk_for_platform, get_platform_spec,
@@ -43,6 +46,7 @@ pub struct MultiplexOutcome {
 pub struct GatewayMultiplexer {
     slots: BTreeMap<String, ProfileGatewaySlot>,
     default_profile: String,
+    approval_hooks: ApprovalHooks,
 }
 
 impl GatewayMultiplexer {
@@ -50,7 +54,27 @@ impl GatewayMultiplexer {
         Self {
             slots: BTreeMap::new(),
             default_profile: default_profile.into(),
+            approval_hooks: ApprovalHooks::default(),
         }
+    }
+
+    pub fn with_approval_hooks(mut self, hooks: ApprovalHooks) -> Self {
+        self.approval_hooks = hooks;
+        self
+    }
+
+    pub fn set_approval_hooks(&mut self, hooks: ApprovalHooks) {
+        self.approval_hooks = hooks;
+    }
+
+    pub fn with_approval_control_callback(mut self, cb: ApprovalControlCallback) -> Self {
+        self.approval_hooks.on_control = Some(cb);
+        self
+    }
+
+    pub fn with_approval_notifier_callback(mut self, cb: ApprovalNotifierCallback) -> Self {
+        self.approval_hooks.on_register_notifier = Some(cb);
+        self
     }
 
     pub fn add_slot(
@@ -168,46 +192,14 @@ impl GatewayMultiplexer {
                 });
             }
             BusyDecision::ControlBypass(cmd) => {
-                let msg = {
-                    let mut guard = slot
-                        .guard
-                        .lock()
-                        .map_err(|_| "busy guard lock poisoned".to_string())?;
-                    match cmd {
-                        ControlCommand::Stop => {
-                            if guard.cancel_active(&identity.session_key) {
-                                "Stopped active turn.".to_string()
-                            } else {
-                                "No active turn running.".to_string()
-                            }
-                        }
-                        ControlCommand::New => {
-                            let gen = guard.reset_session(&identity.session_key);
-                            format!("Started fresh session (generation {gen}).")
-                        }
-                        ControlCommand::Steer => {
-                            let text = extract_steer_text(&ev.text).unwrap_or("");
-                            if !text.is_empty()
-                                && guard.send_steer(&identity.session_key, text.to_string())
-                            {
-                                "Steering active turn.".to_string()
-                            } else {
-                                "No active turn to steer.".to_string()
-                            }
-                        }
-                        ControlCommand::Status => format!(
-                            "Session {} | active={} | queued={}",
-                            guard.effective_session_id(&identity.session_key),
-                            guard.is_active(&identity.session_key),
-                            guard.queued_len(&identity.session_key)
-                        ),
-                        ControlCommand::Queue => format!(
-                            "Queued messages: {}",
-                            guard.queued_len(&identity.session_key)
-                        ),
-                        other => format!("Control acknowledged: {other:?}"),
-                    }
-                };
+                let msg = execute_control_command(
+                    &slot.guard,
+                    &identity.session_key,
+                    cmd,
+                    &ev.text,
+                    Some(slot.profile.home_dir.as_path()),
+                    &self.approval_hooks,
+                );
                 return Ok(MultiplexOutcome {
                     accepted: true,
                     queued_position: None,
@@ -220,6 +212,17 @@ impl GatewayMultiplexer {
             }
             BusyDecision::ExecuteImmediately => {}
         }
+
+        let should_deliver = slot.config.gateway.deliver_outbound_webhooks
+            || payload
+                .get("deliver_outbound")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let override_url = payload
+            .get("outbound_url")
+            .and_then(|v| v.as_str())
+            .filter(|url| slot.config.security.allow_private_urls || url.starts_with("https://"))
+            .map(ToString::to_string);
 
         let mut next_prompt = Some(ev.text.clone());
         let mut last_outcome = None;
@@ -235,6 +238,55 @@ impl GatewayMultiplexer {
                 guard.register_turn(&identity.session_key, cancel.clone(), Some(steer_tx));
                 guard.effective_session_id(&identity.session_key)
             };
+
+            let _approval_guard =
+                self.approval_hooks
+                    .on_register_notifier
+                    .as_ref()
+                    .and_then(|register| {
+                        let secrets = slot.profile.secrets.clone();
+                        let platform = ev.platform.clone();
+                        let chat_id = ev.chat_id.clone();
+                        let override_url = override_url.clone();
+                        register(
+                            Some(slot.profile.home_dir.as_path()),
+                            &active_sid,
+                            Arc::new(move |notice: String| {
+                                if should_deliver {
+                                    let secrets = secrets.clone();
+                                    let platform = platform.clone();
+                                    let chat_id = chat_id.clone();
+                                    let override_url = override_url.clone();
+                                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                                        handle.spawn(async move {
+                                            let action =
+                                                DeliveryAction::InterimSend { text: notice };
+                                            if let Ok(mut spec) = build_outbound_request(
+                                                &platform, &secrets, &chat_id, &action,
+                                            ) {
+                                                if let Some(u) = override_url {
+                                                    spec.url = u;
+                                                }
+                                                let client = Client::new();
+                                                let mut req =
+                                                    client.post(&spec.url).json(&spec.body);
+                                                for (k, v) in spec.headers {
+                                                    req = req.header(&k, v);
+                                                }
+                                                let _ = req.send().await;
+                                            }
+                                        });
+                                    }
+                                } else {
+                                    tracing::info!(
+                                        platform = %platform,
+                                        chat_id = %chat_id,
+                                        "Approval prompt notification: {notice}"
+                                    );
+                                }
+                            }),
+                        )
+                    });
 
             let scope = Arc::clone(&slot.profile);
             let agent = slot.agent.clone();
@@ -253,6 +305,8 @@ impl GatewayMultiplexer {
                     .await
             })
             .await;
+
+            drop(_approval_guard);
 
             next_prompt = if let Ok(mut guard) = slot.guard.lock() {
                 if let Some(q) = guard.pop_next_queued(&identity.session_key) {
@@ -280,21 +334,12 @@ impl GatewayMultiplexer {
         .to_string();
 
         let mut outbound_dispatched = false;
-        let should_deliver = slot.config.gateway.deliver_outbound_webhooks
-            || payload
-                .get("deliver_outbound")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
         if should_deliver {
             if let Ok(mut spec) =
                 build_outbound_request(&ev.platform, &slot.profile.secrets, &ev.chat_id, &action)
             {
-                if let Some(override_url) = payload.get("outbound_url").and_then(|v| v.as_str()) {
-                    if slot.config.security.allow_private_urls
-                        || override_url.starts_with("https://")
-                    {
-                        spec.url = override_url.to_string();
-                    }
+                if let Some(u) = override_url {
+                    spec.url = u;
                 }
                 let client = Client::new();
                 let mut req = client.post(&spec.url).json(&spec.body);
@@ -513,5 +558,78 @@ mod tests {
             .unwrap();
         assert_eq!(out.delivery_action_kind, "control_bypass");
         assert_eq!(out.chunks, vec!["Queued messages: 2".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn multiplex_approval_hooks_handle_control_and_notifier_lifecycle() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = TempDir::new().unwrap();
+        let cfg = Arc::new(SaifConfig::default());
+        let p_default = slot_for("default", tmp.path(), &[], true);
+        let expected_home = p_default.home_dir.clone();
+
+        let notifier_registered = Arc::new(AtomicBool::new(false));
+        let notifier_dropped = Arc::new(AtomicBool::new(false));
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let reg_flag = Arc::clone(&notifier_registered);
+        let drop_flag = Arc::clone(&notifier_dropped);
+
+        let mux = GatewayMultiplexer::new("default")
+            .with_approval_control_callback(Arc::new(move |home, sid, approved, req_id| {
+                assert_eq!(home, Some(expected_home.as_path()));
+                format!("mux:{sid}:{approved}:{}", req_id.unwrap_or("none"))
+            }))
+            .with_approval_notifier_callback(Arc::new(move |home, _sid, send_notice| {
+                assert!(home.is_some());
+                reg_flag.store(true, Ordering::SeqCst);
+                send_notice("Approval needed".to_string());
+                Some(Box::new(DropFlag(Arc::clone(&drop_flag))))
+            }));
+
+        let mut mux = mux;
+        mux.add_slot(
+            Arc::clone(&p_default),
+            Arc::clone(&cfg),
+            runner(&p_default, &cfg),
+        );
+
+        let approve_payload = serde_json::json!({
+            "channel_id": "ch_ap",
+            "author": { "id": "u1" },
+            "content": "/approve apr-55"
+        });
+        let out = mux
+            .handle_inbound_event("discord", &approve_payload, tmp.path())
+            .await
+            .unwrap();
+        assert_eq!(out.delivery_action_kind, "control_bypass");
+        assert_eq!(
+            out.chunks,
+            vec!["mux:agent:main:discord:ch_ap:true:apr-55".to_string()]
+        );
+
+        let deny_payload = serde_json::json!({
+            "channel_id": "ch_ap",
+            "author": { "id": "u1" },
+            "content": "/deny"
+        });
+        let deny_out = mux
+            .handle_inbound_event("discord", &deny_payload, tmp.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            deny_out.chunks,
+            vec!["mux:agent:main:discord:ch_ap:false:none".to_string()]
+        );
+        assert!(!notifier_registered.load(Ordering::SeqCst));
+        assert!(!notifier_dropped.load(Ordering::SeqCst));
     }
 }

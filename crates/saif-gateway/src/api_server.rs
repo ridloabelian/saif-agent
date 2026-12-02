@@ -1,7 +1,8 @@
 use crate::multiplex::GatewayMultiplexer;
 use crate::platforms::builtin_platform_specs;
-use axum::body::Body;
-use axum::extract::{Path as AxumPath, State};
+use crate::whatsapp::{constant_time_eq, verify_webhook_challenge, verify_whatsapp_signature};
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -11,6 +12,7 @@ use saif_config::ProfileScope;
 use saif_core::{AgentEvent, AgentRunner, TurnOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -63,7 +65,10 @@ pub fn build_gateway_router(state: GatewayHttpState) -> Router {
         .route("/v1/chat/completions", post(openai_chat_completions))
         .route("/v1/platforms", get(list_platforms))
         .route("/webhook", post(webhook_ingress))
-        .route("/webhooks/{platform}", post(platform_webhook_ingress))
+        .route(
+            "/webhooks/{platform}",
+            get(platform_webhook_verify).post(platform_webhook_ingress),
+        )
         .with_state(Arc::new(state))
 }
 
@@ -73,18 +78,6 @@ async fn health() -> Json<Value> {
 
 async fn list_platforms() -> Json<Value> {
     Json(json!({ "platforms": builtin_platform_specs() }))
-}
-
-/// Constant-time byte comparison (length mismatch still walks the longer operand).
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = a.len() ^ b.len();
-    let max = a.len().max(b.len());
-    for i in 0..max {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= usize::from(x ^ y);
-    }
-    diff == 0
 }
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -426,13 +419,60 @@ async fn webhook_ingress(
     }))
 }
 
+async fn platform_webhook_verify(
+    State(state): State<Arc<GatewayHttpState>>,
+    AxumPath(platform): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let p_norm = platform.trim().to_ascii_lowercase();
+    if p_norm != "whatsapp" && p_norm != "whatsapp_cloud" {
+        return (
+            StatusCode::NOT_FOUND,
+            "webhook verification unsupported for platform".to_string(),
+        )
+            .into_response();
+    }
+    let Some(expected_token) = state.gateway_secret("WHATSAPP_VERIFY_TOKEN") else {
+        return (StatusCode::FORBIDDEN, "forbidden".to_string()).into_response();
+    };
+    match verify_webhook_challenge(
+        params.get("hub.mode").map(String::as_str),
+        params.get("hub.verify_token").map(String::as_str),
+        params.get("hub.challenge").map(String::as_str),
+        &expected_token,
+    ) {
+        Ok(challenge) => (StatusCode::OK, challenge).into_response(),
+        Err(status) => (status, "forbidden".to_string()).into_response(),
+    }
+}
+
 async fn platform_webhook_ingress(
     State(state): State<Arc<GatewayHttpState>>,
     headers: HeaderMap,
     AxumPath(platform): AxumPath<String>,
-    Json(payload): Json<Value>,
+    body: Bytes,
 ) -> Result<Json<Value>, (StatusCode, String)> {
     require_webhook_secret(&state, &headers)?;
+    let p_norm = platform.trim().to_ascii_lowercase();
+    if p_norm == "whatsapp" || p_norm == "whatsapp_cloud" {
+        if let Some(app_secret) = state.gateway_secret("WHATSAPP_APP_SECRET") {
+            let sig = headers
+                .get("x-hub-signature-256")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !verify_whatsapp_signature(&app_secret, &body, sig) {
+                return Err(unauthorized());
+            }
+        }
+    }
+
+    let payload: Value = serde_json::from_slice(&body).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("invalid JSON payload: {e}"),
+        )
+    })?;
+
     if let Some(mux) = &state.multiplexer {
         let out = mux
             .handle_inbound_event(&platform, &payload, &state.cwd)
@@ -769,5 +809,110 @@ mod tests {
         assert!(a < b);
         assert!(text.contains("\"finish_reason\":\"stop\""));
         assert!(text.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[tokio::test]
+    async fn whatsapp_webhook_get_challenge_validates_verify_token() {
+        let tmp = TempDir::new().unwrap();
+        let (llm, _seen) = spawn_llm(false).await;
+        let mut secrets = BTreeMap::new();
+        secrets.insert(
+            "WHATSAPP_VERIFY_TOKEN".to_string(),
+            "meta-verify-123".to_string(),
+        );
+        let gw = spawn_gateway(&tmp, llm, secrets).await;
+        let client = reqwest::Client::new();
+
+        for path in ["whatsapp", "whatsapp_cloud"] {
+            let ok = client
+                .get(format!(
+                    "http://{gw}/webhooks/{path}?hub.mode=subscribe&hub.verify_token=meta-verify-123&hub.challenge=ch_ok_42"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ok.status(), reqwest::StatusCode::OK, "{path}");
+            assert_eq!(ok.text().await.unwrap(), "ch_ok_42");
+
+            let bad_tok = client
+                .get(format!(
+                    "http://{gw}/webhooks/{path}?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=ch_ok_42"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad_tok.status(), reqwest::StatusCode::FORBIDDEN, "{path}");
+        }
+
+        let unsupported = client
+            .get(format!(
+                "http://{gw}/webhooks/discord?hub.mode=subscribe&hub.verify_token=meta-verify-123&hub.challenge=1"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unsupported.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn whatsapp_webhook_post_verifies_hmac_before_json_and_dispatches() {
+        let tmp = TempDir::new().unwrap();
+        let (llm, seen) = spawn_llm(false).await;
+        let mut secrets = BTreeMap::new();
+        secrets.insert(
+            "WHATSAPP_APP_SECRET".to_string(),
+            "wa-secret-99".to_string(),
+        );
+        let gw = spawn_gateway(&tmp, llm, secrets).await;
+        let client = reqwest::Client::new();
+        let url = format!("http://{gw}/webhooks/whatsapp_cloud");
+
+        // Invalid JSON with missing signature MUST return 401 (verified before JSON parse), not 400.
+        let missing_sig = client
+            .post(&url)
+            .body("{not-valid-json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_sig.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let payload = br#"{"entry":[{"changes":[{"value":{"messages":[{"from":"628111222","text":{"body":"halo meta"}}]}}]}]}"#;
+        let bad_sig = client
+            .post(&url)
+            .header(
+                "x-hub-signature-256",
+                "sha256=0000000000000000000000000000000000000000000000000000000000000000",
+            )
+            .body(payload.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_sig.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let sig = format!(
+            "sha256={}",
+            hex::encode(crate::whatsapp::hmac_sha256(b"wa-secret-99", payload))
+        );
+        let ok = client
+            .post(&url)
+            .header("x-hub-signature-256", sig)
+            .body(payload.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), reqwest::StatusCode::OK);
+        let body: Value = ok.json().await.unwrap();
+        assert_eq!(body["accepted"], true);
+        assert_eq!(
+            body["identity"]["session_key"],
+            "agent:main:whatsapp_cloud:628111222"
+        );
+
+        let reqs = seen.lock().await;
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0]["messages"].as_array().unwrap().last().unwrap()["content"],
+            "halo meta"
+        );
     }
 }
