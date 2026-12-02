@@ -41,6 +41,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Test core crates
+        run: cargo test -p saif-platform -p saif-config -p saif-cron -p saif-skills
+
       - name: Build release binaries
         run: cargo build --release --bins --target ${{ matrix.target }}
 
@@ -100,9 +103,10 @@ jobs:
               && mkdir -p /data/.saif && chown -R saif:saif /data
           COPY ${TARGETPLATFORM}/saif /usr/local/bin/saif
           COPY ${TARGETPLATFORM}/saif-acp /usr/local/bin/saif-acp
+          COPY ${TARGETPLATFORM}/LICENSE ${TARGETPLATFORM}/NOTICE /usr/share/doc/saif-agent/
           USER saif
           ENV SAIF_HOME=/data/.saif
-          EXPOSE 8788 8642
+          EXPOSE 8787 8788
           ENTRYPOINT ["saif"]
           CMD ["status"]
           EOF

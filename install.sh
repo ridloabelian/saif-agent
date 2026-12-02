@@ -38,6 +38,11 @@ case "$OS" in
     ;;
 esac
 
+case "$VERSION" in
+  latest|v*) ;;
+  *) VERSION="v${VERSION}" ;;
+esac
+
 if [ "$VERSION" = "latest" ]; then
   BASE_URL="https://github.com/${REPO}/releases/latest/download"
 else
