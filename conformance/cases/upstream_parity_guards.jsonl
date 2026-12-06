@@ -20,3 +20,23 @@
 {"op":"upstream_classify","name":"agent_redaction_dir_port","path":"agent/redaction/cli_flags.py","status":"A","expected_class":"port_required","expected_subsystem":"profile_secrets"}
 {"op":"upstream_classify","name":"bootstrap_installer_runtime_specific","path":"apps/bootstrap-installer/main.rs","status":"M","expected_class":"skip_runtime_specific","expected_subsystem":null}
 {"op":"upstream_classify","name":"agents_md_noise","path":"AGENTS.md","status":"M","expected_class":"ignored_noise","expected_subsystem":null}
+{"op":"upstream_classify","name":"hermes_yaml_port","path":"hermes_yaml.py","status":"M","expected_class":"port_required","expected_subsystem":"config_skin_i18n"}
+{"op":"upstream_classify","name":"sqlite_support_port","path":"sqlite_support.py","status":"M","expected_class":"port_required","expected_subsystem":"persistence_kanban"}
+{"op":"upstream_classify","name":"storage_errors_port","path":"storage_errors.py","status":"M","expected_class":"port_required","expected_subsystem":"persistence_kanban"}
+{"op":"upstream_classify","name":"trajectory_compressor_port","path":"trajectory_compressor.py","status":"M","expected_class":"port_required","expected_subsystem":"prompt_turn_engine"}
+{"op":"upstream_classify","name":"oxfmtrc_noise","path":".oxfmtrc.json","status":"R055","expected_class":"ignored_noise","expected_subsystem":null}
+{"op":"upstream_classify","name":"ruff_toml_noise","path":"ruff.toml","status":"M","expected_class":"ignored_noise","expected_subsystem":null}
+{"op":"upstream_classify","name":"desktop_oxlint_noise","path":"apps/desktop/oxlint.config.ts","status":"A","expected_class":"ignored_noise","expected_subsystem":null}
+{"op":"redact_sensitive_text","name":"url_query_api_key_redacted","input":"https://api.example/v1?api_key=supersecret123&ok=1","expected":"https://api.example/v1?api_key=[REDACTED_SECRET]&ok=1"}
+{"op":"redact_sensitive_text","name":"truncated_quoted_cli_flag","input":"mytool --token \"trunc_secret_no_end","expected":"mytool --token [REDACTED_SECRET]"}
+{"op":"redact_sensitive_text","name":"bare_kv_password_redacted","input":"password=hunter2_secret","expected":"password=[REDACTED_SECRET]"}
+{"op":"approval_guard","name":"approval_quoted_rm_rf","command":"'rm' '-rf' /","expect_dangerous":true,"expect_remote_vcs":false}
+{"op":"approval_guard","name":"approval_flock_rm_rf","command":"flock /tmp/a.lock rm -rf /","expect_dangerous":true,"expect_remote_vcs":false}
+{"op":"approval_guard","name":"approval_screen_ls_safe","command":"screen -ls reboot","expect_dangerous":false,"expect_remote_vcs":false}
+{"op":"approval_guard","name":"approval_git_tail_opt_push_main","command":"git -C ~/my-git push origin main","expect_dangerous":false,"expect_remote_vcs":true}
+{"op":"approval_guard","name":"approval_git_redirect_push_main","command":"git push origin 2>/dev/null main","expect_dangerous":false,"expect_remote_vcs":true}
+{"op":"approval_guard","name":"approval_git_feature_branch_safe","command":"git push origin feat-x","expect_dangerous":false,"expect_remote_vcs":false}
+{"op":"approval_guard","name":"approval_git_dry_run_safe","command":"git push --dry-run origin main","expect_dangerous":false,"expect_remote_vcs":false}
+{"op":"approval_guard","name":"approval_gh_pr_merge","command":"gh pr merge 99","expect_dangerous":false,"expect_remote_vcs":true}
+{"op":"approval_guard","name":"approval_gh_api_field_write","command":"gh api repos/o/r/issues -f title=hi","expect_dangerous":false,"expect_remote_vcs":true}
+{"op":"approval_guard","name":"approval_gh_api_get_safe","command":"gh api -X GET repos/o/r/issues -f per_page=10","expect_dangerous":false,"expect_remote_vcs":false}

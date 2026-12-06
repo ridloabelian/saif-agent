@@ -29,15 +29,33 @@ fn api_key_re() -> &'static Regex {
     })
 }
 
-/// CLI credential flags (`--api-key sk-...`, `--token=abc`, `-k secret`). The flag must start the
-/// text or follow whitespace / `=` / `(` / `,` / `[` (so prose like `non-token` or quoted dict keys
-/// like `"--token":` never match), and must be followed by `=` or whitespace plus a value.
-/// Longer alternatives come first because the regex engine is leftmost-first.
+/// CLI credential flags (`--api-key sk-...`, `--token=abc`, `-k secret`), including
+/// truncated/unclosed quoted values at end-of-line.
 fn cli_flag_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?m)(^|[\s=(,\[])(--access-token|--auth-token|--api-key|--password|--secret|--token|--pass|-k)(=|[ \t]+)("[^"\n]*"|'[^'\n]*'|[^\s"'`\-,;)\]][^\s"'`,;)\]]*)"#,
+            r#"(?m)(^|[\s=(,\[])(--access-token|--auth-token|--api-key|--password|--secret|--token|--pass|-k)(=|[ \t]+)("[^"\n]*"|'[^'\n]*'|"[^"\n]*$|'[^'\n]*$|[^\s"'`\-,;)\]][^\s"'`,;)\]]*)"#,
+        )
+        .unwrap_or_else(|_| unreachable!())
+    })
+}
+
+fn url_query_secret_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)([?&](?:api_?key|access_?token|auth_?token|token|secret|password|passwd)=)([^&\s#"']+)"#,
+        )
+        .unwrap_or_else(|_| unreachable!())
+    })
+}
+
+fn bare_kv_secret_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?m)(^|[\s(,\[{;])((?i:api_?key|access_?token|auth_?token|client_?secret|secret_?key|private_?key|password|passwd))([ \t]*[:=][ \t]*)("[^"\n]*"|'[^'\n]*'|"[^"\n]*$|'[^'\n]*$|[^\s,;'"`)\]}]+)"#,
         )
         .unwrap_or_else(|_| unreachable!())
     })
@@ -45,7 +63,7 @@ fn cli_flag_re() -> &'static Regex {
 
 /// Structured secret redaction matching Hermes `agent/redact_*.py` boundaries:
 /// masks Bearer headers, database connection string credentials, API/bot token shapes,
-/// and values passed to CLI credential flags.
+/// URL query parameters, CLI credential flags, and bare key-value secret assignments.
 pub fn redact_sensitive_text(input: &str) -> String {
     if input.is_empty() {
         return String::new();
@@ -53,10 +71,27 @@ pub fn redact_sensitive_text(input: &str) -> String {
     let step1 = bearer_re().replace_all(input, "${1}[REDACTED_SECRET]");
     let step2 = connstr_re().replace_all(&step1, "${1}[REDACTED_DB_SECRET]${3}");
     let step3 = api_key_re().replace_all(&step2, "[REDACTED_API_KEY]");
-    cli_flag_re()
-        .replace_all(&step3, |caps: &Captures| {
+    let step4 = url_query_secret_re().replace_all(&step3, |caps: &Captures| {
+        if caps[2].starts_with("[REDACTED") {
+            caps[0].to_string()
+        } else {
+            format!("{}[REDACTED_SECRET]", &caps[1])
+        }
+    });
+    let step5 = cli_flag_re().replace_all(&step4, |caps: &Captures| {
+        let value = &caps[4];
+        if value.starts_with("[REDACTED") {
+            return caps[0].to_string();
+        }
+        format!("{}{}{}[REDACTED_SECRET]", &caps[1], &caps[2], &caps[3])
+    });
+    bare_kv_secret_re()
+        .replace_all(&step5, |caps: &Captures| {
             let value = &caps[4];
-            if value.starts_with("[REDACTED") {
+            if value.starts_with("[REDACTED")
+                || value.starts_with("\"[REDACTED")
+                || value.starts_with("'[REDACTED")
+            {
                 return caps[0].to_string();
             }
             format!("{}{}{}[REDACTED_SECRET]", &caps[1], &caps[2], &caps[3])
@@ -133,6 +168,30 @@ mod tests {
         assert_eq!(
             redact_sensitive_text("Normal status message without secrets (port 8787)."),
             "Normal status message without secrets (port 8787)."
+        );
+    }
+
+    #[test]
+    fn redacts_url_query_truncated_cli_quotes_and_bare_kv_assignments() {
+        assert_eq!(
+            redact_sensitive_text("https://api.example/v1?api_key=supersecret123&ok=1"),
+            "https://api.example/v1?api_key=[REDACTED_SECRET]&ok=1"
+        );
+        assert_eq!(
+            redact_sensitive_text("https://mcp.example/sse?token=tok999#frag"),
+            "https://mcp.example/sse?token=[REDACTED_SECRET]#frag"
+        );
+        assert_eq!(
+            redact_sensitive_text(r#"mytool --token "trunc_secret_no_end"#),
+            "mytool --token [REDACTED_SECRET]"
+        );
+        assert_eq!(
+            redact_sensitive_text("password=hunter2_secret"),
+            "password=[REDACTED_SECRET]"
+        );
+        assert_eq!(
+            redact_sensitive_text("cfg={api_key: 'my_secret_val', ok: 1}"),
+            "cfg={api_key: [REDACTED_SECRET], ok: 1}"
         );
     }
 }

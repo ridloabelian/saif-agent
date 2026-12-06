@@ -2,9 +2,9 @@
   "schema_version": 1,
   "upstream_repo": "https://github.com/NousResearch/hermes-agent.git",
   "tracked_branch": "main",
-  "synced_commit": "dad1bda14774da769012b1ca5c548d6a6cd7f66b",
-  "synced_at": "2026-12-02T07:41:19.464987330+00:00",
-  "synced_subject": "fix(profiles): clone-all no longer re-creates excluded root junctions on Windows",
+  "synced_commit": "55f5ea18902fd60212b5c2cdcdeef3ad10f1c777",
+  "synced_at": "2026-12-06T08:04:06.373328079+00:00",
+  "synced_subject": "Merge pull request #164842 from NousResearch/feat/hadesk-149-plugin-ws-tickets",
   "ignore_globs": [
     "plugin-catalog/**",
     "contributors/**",
@@ -52,7 +52,16 @@
     "**/AGENTS.md",
     "lefthook.yml",
     "*.example",
-    "justfile"
+    "justfile",
+    ".oxfmtrc.json",
+    ".prettierrc",
+    "eslint.config.shared.mjs",
+    "oxlint.config.shared.mts",
+    "pnpm-workspace.yaml",
+    "ruff.toml",
+    "apps/desktop/eslint.config.mjs",
+    "apps/desktop/oxlint.config.ts",
+    "apps/desktop/oxlint-plugins/**"
   ],
   "runtime_specific_prefixes": [
     "hermes_cli/hermes_bootstrap",
@@ -115,7 +124,8 @@
         "config_effective.py",
         "skin_engine.py",
         "agent/i18n.py",
-        "locales/"
+        "locales/",
+        "hermes_yaml.py"
       ],
       "rust_targets": [
         "crates/saif-config/src/config.rs",
@@ -131,7 +141,8 @@
       "description": "PromptBuilder byte-stable caching, AgentRunner turn phases, role alternation, ContextCompressor",
       "hermes_prefixes": [
         "run_agent.py",
-        "agent/"
+        "agent/",
+        "trajectory_compressor.py"
       ],
       "rust_targets": [
         "crates/saif-core/src/runner.rs",
@@ -182,7 +193,9 @@
         "kanban_db.py",
         "hermes_cli/kanban",
         "persistence_assembly.py",
-        "session_retention.py"
+        "session_retention.py",
+        "sqlite_support.py",
+        "storage_errors.py"
       ],
       "rust_targets": [
         "crates/saif-persistence/src/schema.rs",

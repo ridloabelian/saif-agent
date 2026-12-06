@@ -154,6 +154,22 @@ fn cli_status_cron_kanban_profile_and_migrate_e2e() {
         .output()
         .unwrap();
     assert!(mcp_list.status.success());
+
+    fs::write(
+        home.join("config.yaml"),
+        "mcp_servers:\n  leak_check:\n    command: \"mcp-srv --token supersecret_cli_tok\"\n  url_check:\n    url: \"https://mcp.example/sse?api_key=url_secret_987\"\n",
+    )
+    .unwrap();
+    let mcp_redacted = Command::new(saif_bin())
+        .args(["mcp", "list"])
+        .env("SAIF_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(mcp_redacted.status.success());
+    let out = String::from_utf8_lossy(&mcp_redacted.stdout);
+    assert!(out.contains("[REDACTED_SECRET]"), "{out}");
+    assert!(!out.contains("supersecret_cli_tok"), "{out}");
+    assert!(!out.contains("url_secret_987"), "{out}");
 }
 
 #[test]

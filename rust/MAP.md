@@ -76,29 +76,38 @@
 | Interactive `ApprovalBroker` | `ApprovalBroker::global()` + `SessionApprovalGuard` wired across `TerminalTool`, `saif-tui`, `saif-web` `/ws`, `GatewayMultiplexer`, `TelegramAdapter`, `DiscordGatewayAdapter`, and `SlackSocketAdapter` | done | `/approve [id]` & `/deny [id]` resolve live turns cleanly |
 | Live Messaging Gateways & WSS TLS | `DiscordGatewayAdapter` (Gateway v10 WS + REST), `SlackSocketAdapter` (`apps.connections.open` + envelope ACK + `chat.postMessage`/`update`), `WhatsAppCloud` (RFC 2104 HMAC-SHA256, Meta challenge, Graph API v21.0), `tokio-tungstenite` `rustls-tls-webpki-roots` | done | `DiscordGatewayAdapter` & `SlackSocketAdapter` auto-spawned in `saif gateway run` |
 
+### v0.1.4 — Upstream Parity Sync (`dad1bda14774` -> `55f5ea18902f`)
+| Unit / Feature | Scope Delivered | Status | Notes |
+|---|---|---|---|
+| Approval & Command-Detection Hardening | `dequote_command_and_option_words`, `strip_inert_heredocs` (preserving `$((...))`), `extract_detection_variants` wrapper peeling + query-mode stops, and `detect_remote_vcs_writes` enforced for delegated child & `strict` mode | done | `crates/saif-tools/src/builtin_tools.rs`, `crates/saif-tools/src/lib.rs` |
+| MCP Security & CLI Redaction | `MAX_MCP_TOOL_RESULT_BYTES` (`100_000`), `strip_mcp_meta_keys`, `sanitize_mcp_display_text`, `validate_mcp_tool_schema`, tool discovery threat/unicode filtering, & `saif mcp list` secret redaction | done | `crates/saif-tools/src/mcp.rs`, `crates/saif-cli/src/main.rs` |
+| `CredentialPool` & Transport Backoff | `CooldownKind`, `FailureDetail`, `transient_bench_seconds`, model-scoped `model_cooldowns`, `select_for_model`, `record_failure_detailed`, `reset_provider_cooldowns`, & `Retry-After` wiring | done | `crates/saif-providers/src/{credential_pool.rs,transport.rs,catalog.rs}` |
+| Sandbox/CWD, Redaction, Storage, Gateway, Compressor | Docker `--name` + `docker rm -f -v` cleanup (`docker_cleanup_args`), `ensure_existing_cwd`, URL-query/truncated-quote/bare-KV redaction, `PersistenceError::is_disk_full`, `/stop` queue hold + `/resume`, & language-preserving `ContextCompressor` fallback | done | `saif-tools`, `saif-config`, `saif-persistence`, `saif-gateway`, `saif-core` |
+| Conformance & Upstream Lock Classifier | Classified all unmapped upstream paths (`unmapped_count == 0`), expanded `upstream_parity_guards.jsonl` (`22` -> `42`), added `approval_guard` oracle op & `v014_upstream_sync_parity_e2e` | done | `conformance/UPSTREAM_LOCK.json`, `crates/saif-conformance` |
+
 ## Verification & Benchmark Summary
 
-Verified after final `v0.1.3` edits on `rustc 1.100.0` / `cargo 1.100.0`:
+Verified after final `v0.1.4` edits on `rustc 1.100.1` (`20ddd0171 2026-11-25`) / `cargo 1.100.1` (`3acc79c0c 2026-11-05`):
 
 - **Formatting & Static Analysis**:
   - `cargo fmt --all -- --check` + `apps/saif-web-ui` + `apps/saif-desktop/src-tauri`: passed (exit `0`).
   - `cargo clippy --workspace --all-targets -- -D warnings` + `apps/saif-web-ui`: passed across all workspace crates with `0` warnings.
   - Stub scan (`grep -rn --include="*.rs" "todo!\|unimplemented!" crates/ apps/`): `0` matches (`ZERO_STUBS`).
-- **Automated Test Suites (`cargo test --workspace` + `saif-web-ui`)**: **204 passed, 0 failed, 0 ignored** (`193` workspace + `11` `saif-web-ui`; verified at upstream sync `dad1bda14774`):
+- **Automated Test Suites (`cargo test --workspace` + `saif-web-ui`)**: **224 passed, 0 failed, 0 ignored** (`213` workspace + `11` `saif-web-ui`; verified at upstream sync `55f5ea18902f`):
   - `saif-platform` unit tests: **6 passed**.
-  - `saif-config` unit tests: **17 passed** (including `ApprovalBroker` approved/denied/timeout/cleanup flows).
-  - `saif-persistence` / `saif-providers` / `saif-skills` / `saif-cron` / `saif-plugins` / `saif-core` / `saif-acp`: **7 / 7 / 4 / 10 / 4 / 4 / 5 passed**.
-  - `saif-tools` unit tests: **30 passed** (including persistent stdio PID reuse, 1x EOF reconnect, Streamable HTTP MCP JSON+SSE+SSRF, and interactive `TerminalTool` approval).
+  - `saif-config` unit tests: **18 passed** (including `ApprovalBroker` flows and URL-query/truncated-quote/bare-KV redaction).
+  - `saif-persistence` / `saif-providers` / `saif-skills` / `saif-cron` / `saif-plugins` / `saif-core` / `saif-acp`: **8 / 12 / 4 / 10 / 4 / 5 / 5 passed**.
+  - `saif-tools` unit tests: **40 passed** (including wrapper peeling, quote/heredoc evasion checks, remote VCS writes, persistent stdio PID reuse, 1x EOF reconnect, Streamable HTTP MCP + `_meta`/schema/`100_000`-byte cap, Docker cleanup args, deleted-CWD guards, and interactive `TerminalTool` approval).
   - `saif-tui` & `saif-web` unit tests: **7** & **4 passed** (including `/approve` & `/deny` + WS `approval.required`/`approval.resolve`).
-  - `saif-gateway` tests: **26 passed** (**23** unit + **3** `tests/live_adapters.rs` E2E for live Discord WS, Slack Socket Mode WS, and WhatsApp Cloud webhook/HMAC/Graph API v21.0).
-  - `saif-conformance` `tests/oracle_replay.rs`: **22 passed** (10 oracle replays + native WASM `TerminalScreenBuffer` CSI replay + the 11 `saif-web-ui` unit tests compiled in) replaying **130 golden behavioral cases** across 10 `.jsonl` files (`cron_schedules.jsonl` [31], `patch_fuzzy.jsonl` [11], `skills_frontmatter.jsonl` [7], `prompt_injection_scan.jsonl` [7], `sqlite_fts_preview.jsonl` [5], `profile_paths.jsonl` [6], `codex_transport.jsonl` [14], `batch_sharegpt.jsonl` [9], `media_exec_helpers.jsonl` [18], `upstream_parity_guards.jsonl` [22: CLI credential-flag redaction + `approval/`, `terminal_backends/`, `speech/`, `agent/redaction/` classification]).
+  - `saif-gateway` tests: **27 passed** (**24** unit + **3** `tests/live_adapters.rs` E2E for live Discord WS, Slack Socket Mode WS, and WhatsApp Cloud webhook/HMAC/Graph API v21.0; plus `/stop` queue hold + `/resume`).
+  - `saif-conformance` `tests/oracle_replay.rs`: **22 passed** (10 oracle replays + native WASM `TerminalScreenBuffer` CSI replay + the 11 `saif-web-ui` unit tests compiled in) replaying **150 golden behavioral cases** across 10 `.jsonl` files (`cron_schedules.jsonl` [31], `patch_fuzzy.jsonl` [11], `skills_frontmatter.jsonl` [7], `prompt_injection_scan.jsonl` [7], `sqlite_fts_preview.jsonl` [5], `profile_paths.jsonl` [6], `codex_transport.jsonl` [14], `batch_sharegpt.jsonl` [9], `media_exec_helpers.jsonl` [18], `upstream_parity_guards.jsonl` [42: approval guard, wrapper peeling, remote VCS writes, quote/heredoc evasion, CLI/URL/KV redaction, & repo path classification]).
   - `saif-conformance` `tests/invariants_e2e.rs`: **7 passed**.
   - `saif-conformance` `tests/waves3_6_e2e.rs`: **6 passed**.
-  - `saif-conformance` `tests/phases1_7_e2e.rs`: **17 passed** (hardening wave + Phases 1–7 + `v0.1.3` E2E: persistent stdio PID reuse & Streamable HTTP MCP, interactive `/approve` & `/deny` over `GatewayMultiplexer`, live mock Discord WS + Slack Socket Mode + WhatsApp Cloud HMAC/challenge/Graph API).
+  - `saif-conformance` `tests/phases1_7_e2e.rs`: **18 passed** (hardening wave + Phases 1–7 + `v0.1.3` + `v0.1.4` E2E: `v014_upstream_sync_parity_e2e`, persistent stdio PID reuse & Streamable HTTP MCP, interactive `/approve` & `/deny` over `GatewayMultiplexer`, live mock Discord WS + Slack Socket Mode + WhatsApp Cloud HMAC/challenge/Graph API).
   - `saif-cli` `tests/cli_e2e.rs`: **10 passed** (`saif doctor` verifying `36 built-in profiles`, `cron tick` live execution, `upstream status/diff/ack`, `gateway`, `auth`, `mcp`, `kanban`, `profile`, `migrate`).
   - `apps/saif-web-ui` unit tests (`cargo test --manifest-path apps/saif-web-ui/Cargo.toml`): **11 passed** (full VT100/CSI cursor positioning, erase modes, DEC private modes/OSC consumption, split-sequence buffering).
 - **WebAssembly & Desktop Targets**:
   - `cargo build --manifest-path apps/saif-web-ui/Cargo.toml --target wasm32-unknown-unknown --release`: passed (exit `0`), emitting `saif_web_ui.wasm` (`228K`, export ABI identical to embedded `crates/saif-web/assets/saif_web_ui.wasm` per `.github/workflows/ci.yml` parity check).
-  - `apps/saif-desktop/src-tauri`: pure-Rust Tauri v2 shell (`v0.1.3`, `build.rs`, `tauri.conf.json`, `src/main.rs`), excluded from headless Linux workspace build because `webkit2gtk` GUI libraries are not installed on this server.
+  - `apps/saif-desktop/src-tauri`: pure-Rust Tauri v2 shell (`v0.1.4`, `build.rs`, `tauri.conf.json`, `src/main.rs`), excluded from headless Linux workspace build because `webkit2gtk` GUI libraries are not installed on this server.
 - **Cold Startup Baseline (`--version`, measured on Wave 1–2 release binary)**:
   - `./target/release/saif --version` (5 runs, isolated temp `SAIF_HOME`): median `2.51 ms` vs `~/.local/bin/hermes --version` (2 read-only runs): median `575.83 ms` (`229.4x` faster).

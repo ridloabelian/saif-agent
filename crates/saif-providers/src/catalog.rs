@@ -600,7 +600,7 @@ pub fn resolve_provider_route_for_home(
     let mut api_key = None;
     if let Some(home) = saif_home {
         let mut pool = CredentialPool::open(home);
-        if let Some(cred) = pool.select(&provider_id, now_epoch) {
+        if let Some(cred) = pool.select_for_model(&provider_id, Some(&model), now_epoch, &[]) {
             pooled_credential_id = Some(cred.id);
             api_key = Some(cred.secret);
             let _ = pool.save();

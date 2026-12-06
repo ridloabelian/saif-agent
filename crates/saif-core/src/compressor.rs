@@ -110,7 +110,7 @@ impl ContextCompressor {
                     c,
                     s,
                     AuxiliaryTask::Compression,
-                    "Summarize the conversation state concisely: goals, files touched, decisions made, and open work.",
+                    "Summarize the conversation state concisely: goals, files touched, decisions made, and open work. Write the summary in the same language as the user's messages, and end by quoting the user's latest open request verbatim.",
                     &transcript_slice,
                     Some(1024),
                 )
@@ -155,11 +155,15 @@ impl ContextCompressor {
 
 fn deterministic_fallback_summary(middle: &[ChatMessage]) -> String {
     let mut user_goals = Vec::new();
+    let mut latest_user_goal: Option<String> = None;
     let mut tools_used = Vec::new();
     for m in middle {
         match m.role {
-            MessageRole::User if user_goals.len() < 5 => {
-                user_goals.push(m.content.chars().take(140).collect::<String>());
+            MessageRole::User => {
+                latest_user_goal = Some(m.content.clone());
+                if user_goals.len() < 5 {
+                    user_goals.push(m.content.chars().take(140).collect::<String>());
+                }
             }
             MessageRole::Tool => {
                 if let Some(name) = &m.tool_name {
@@ -171,15 +175,20 @@ fn deterministic_fallback_summary(middle: &[ChatMessage]) -> String {
             _ => {}
         }
     }
+    let latest_line = match latest_user_goal {
+        Some(req) => format!("\n- Latest user request (verbatim): {req}"),
+        None => String::new(),
+    };
     format!(
-        "Deterministic compaction summary ({} messages):\n- User requests: {}\n- Tools invoked: {}",
+        "Deterministic compaction summary ({} messages):\n- User requests: {}\n- Tools invoked: {}{}",
         middle.len(),
         user_goals.join(" | "),
         if tools_used.is_empty() {
             "none".to_string()
         } else {
             tools_used.join(", ")
-        }
+        },
+        latest_line
     )
 }
 
@@ -228,6 +237,24 @@ mod tests {
             res.messages[3].content.ends_with("(460 chars elided)]"),
             "{}",
             res.messages[3].content
+        );
+    }
+
+    #[tokio::test]
+    async fn deterministic_summary_preserves_latest_user_request_verbatim() {
+        let messages = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("Tolong perbaiki bug cache di router"),
+            ChatMessage::assistant("Baik, saya cek dulu.", None, None),
+            ChatMessage::user("Fokus pada file src/router.rs ya"),
+            ChatMessage::assistant("Siap.", None, None),
+            ChatMessage::user("Lanjut test"),
+        ];
+        let res = ContextCompressor::compress(&messages, 10, None, None).await;
+        let summary = res.summary_text.unwrap();
+        assert!(
+            summary.contains("Tolong perbaiki bug cache di router"),
+            "{summary}"
         );
     }
 }

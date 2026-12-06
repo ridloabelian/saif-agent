@@ -85,9 +85,23 @@ pub fn execute_control_command(
         match cmd {
             ControlCommand::Stop => {
                 let msg = if g.cancel_active(session_key) {
-                    "Stopped active turn.".to_string()
+                    if g.is_queue_held(session_key) {
+                        "Stopped active turn (queued messages held; send /resume or a new message to continue).".to_string()
+                    } else {
+                        "Stopped active turn.".to_string()
+                    }
                 } else {
                     "No active turn running.".to_string()
+                };
+                (msg, false)
+            }
+            ControlCommand::Resume => {
+                let msg = if g.is_active(session_key) {
+                    "Session is already active.".to_string()
+                } else if g.release_hold(session_key) || g.queued_len(session_key) > 0 {
+                    "Resumed held queue.".to_string()
+                } else {
+                    "No held messages to resume.".to_string()
                 };
                 (msg, false)
             }
@@ -106,15 +120,22 @@ pub fn execute_control_command(
                 };
                 (reply, false)
             }
-            ControlCommand::Status => (
-                format!(
-                    "Session: {} | active={} | queued={}",
-                    g.effective_session_id(session_key),
-                    g.is_active(session_key),
-                    g.queued_len(session_key)
-                ),
-                false,
-            ),
+            ControlCommand::Status => {
+                let held_suffix = if g.is_queue_held(session_key) {
+                    " | held=true"
+                } else {
+                    ""
+                };
+                (
+                    format!(
+                        "Session: {} | active={} | queued={}{held_suffix}",
+                        g.effective_session_id(session_key),
+                        g.is_active(session_key),
+                        g.queued_len(session_key)
+                    ),
+                    false,
+                )
+            }
             ControlCommand::Queue => (
                 format!("Queued messages: {}", g.queued_len(session_key)),
                 false,
@@ -165,6 +186,7 @@ pub fn execute_control_command(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlCommand {
     Stop,
+    Resume,
     New,
     Queue,
     Status,
@@ -183,6 +205,7 @@ impl ControlCommand {
             .to_ascii_lowercase();
         match cmd.as_str() {
             "/stop" => Some(Self::Stop),
+            "/resume" => Some(Self::Resume),
             "/new" | "/reset" => Some(Self::New),
             "/queue" => Some(Self::Queue),
             "/status" => Some(Self::Status),
@@ -224,6 +247,7 @@ pub struct ActiveTurnHandle {
 pub struct BusyMessageGuard {
     active_sessions: HashSet<String>,
     pending_queues: HashMap<String, Vec<String>>,
+    held_queues: HashSet<String>,
     active_turns: HashMap<String, ActiveTurnHandle>,
     session_generations: HashMap<String, u64>,
 }
@@ -279,10 +303,27 @@ impl BusyMessageGuard {
         if let Some(handle) = self.active_turns.remove(session_key) {
             handle.cancel.cancel();
             self.active_sessions.remove(session_key);
+            if self.queued_len(session_key) > 0 {
+                self.held_queues.insert(session_key.to_string());
+            }
             true
         } else {
             false
         }
+    }
+
+    pub fn is_queue_held(&self, session_key: &str) -> bool {
+        self.held_queues.contains(session_key)
+    }
+
+    pub fn release_hold(&mut self, session_key: &str) -> bool {
+        self.held_queues.remove(session_key)
+    }
+
+    /// Clear active turn markers without discarding queued messages (used when `/stop` holds the queue).
+    pub fn mark_turn_finished_keep_queue(&mut self, session_key: &str) {
+        self.active_sessions.remove(session_key);
+        self.active_turns.remove(session_key);
     }
 
     pub fn send_steer(&self, session_key: &str, text: String) -> bool {
@@ -297,6 +338,7 @@ impl BusyMessageGuard {
     pub fn reset_session(&mut self, session_key: &str) -> u64 {
         let _ = self.cancel_active(session_key);
         self.pending_queues.remove(session_key);
+        self.held_queues.remove(session_key);
         let gen = self
             .session_generations
             .entry(session_key.to_string())
@@ -320,6 +362,7 @@ impl BusyMessageGuard {
     pub fn mark_idle(&mut self, session_key: &str) -> Vec<String> {
         self.active_sessions.remove(session_key);
         self.active_turns.remove(session_key);
+        self.held_queues.remove(session_key);
         self.pending_queues.remove(session_key).unwrap_or_default()
     }
 
@@ -335,6 +378,7 @@ impl BusyMessageGuard {
             q.push(text.to_string());
             return BusyDecision::Queued { position: q.len() };
         }
+        self.held_queues.remove(session_key);
         BusyDecision::ExecuteImmediately
     }
 }
@@ -367,5 +411,110 @@ mod tests {
         assert_eq!(guard.queued_len(key), 2);
         assert_eq!(guard.pop_next_queued(key).as_deref(), Some("second"));
         assert_eq!(guard.queued_len(key), 1);
+    }
+
+    #[test]
+    fn stop_holds_queue_until_resume_or_new_input_and_new_clears_hold() {
+        let mut guard = BusyMessageGuard::default();
+        let key = "agent:default:discord:42";
+
+        // 1. /stop without queued items keeps exact message and does not hold.
+        guard.register_turn(key, CancellationToken::new(), None);
+        let reply_no_q = execute_control_command(
+            &Mutex::new(BusyMessageGuard::default()),
+            key,
+            ControlCommand::Stop,
+            "/stop",
+            None,
+            &ApprovalHooks::default(),
+        );
+        assert_eq!(reply_no_q, "No active turn running.");
+
+        let m_stop = Mutex::new(BusyMessageGuard::default());
+        m_stop
+            .lock()
+            .unwrap()
+            .register_turn(key, CancellationToken::new(), None);
+        assert_eq!(
+            execute_control_command(
+                &m_stop,
+                key,
+                ControlCommand::Stop,
+                "/stop",
+                None,
+                &ApprovalHooks::default(),
+            ),
+            "Stopped active turn."
+        );
+        assert!(!m_stop.lock().unwrap().is_queue_held(key));
+
+        // 2. /stop with queued items holds the queue; /resume releases it.
+        guard.register_turn(key, CancellationToken::new(), None);
+        assert_eq!(
+            guard.admit(key, "queued-1"),
+            BusyDecision::Queued { position: 1 }
+        );
+        let shared = Mutex::new(guard);
+        let stop_msg = execute_control_command(
+            &shared,
+            key,
+            ControlCommand::Stop,
+            "/stop",
+            None,
+            &ApprovalHooks::default(),
+        );
+        assert!(stop_msg.contains("queued messages held"), "{stop_msg}");
+        {
+            let mut g = shared.lock().unwrap();
+            assert!(g.is_queue_held(key));
+            g.mark_turn_finished_keep_queue(key);
+            assert_eq!(g.queued_len(key), 1);
+        }
+        let status_msg = execute_control_command(
+            &shared,
+            key,
+            ControlCommand::Status,
+            "/status",
+            None,
+            &ApprovalHooks::default(),
+        );
+        assert!(status_msg.contains("held=true"), "{status_msg}");
+
+        let resume_msg = execute_control_command(
+            &shared,
+            key,
+            ControlCommand::Resume,
+            "/resume",
+            None,
+            &ApprovalHooks::default(),
+        );
+        assert_eq!(resume_msg, "Resumed held queue.");
+        assert!(!shared.lock().unwrap().is_queue_held(key));
+        assert_eq!(
+            shared.lock().unwrap().pop_next_queued(key).as_deref(),
+            Some("queued-1")
+        );
+
+        // 3. New user input releases hold; /new clears both queue and hold.
+        {
+            let mut g = shared.lock().unwrap();
+            g.register_turn(key, CancellationToken::new(), None);
+            g.admit(key, "queued-2");
+            assert!(g.cancel_active(key));
+            g.mark_turn_finished_keep_queue(key);
+            assert!(g.is_queue_held(key));
+            assert_eq!(
+                g.admit(key, "fresh message"),
+                BusyDecision::ExecuteImmediately
+            );
+            assert!(!g.is_queue_held(key));
+
+            g.register_turn(key, CancellationToken::new(), None);
+            assert!(g.cancel_active(key));
+            assert!(g.is_queue_held(key));
+            let _ = g.reset_session(key);
+            assert!(!g.is_queue_held(key));
+            assert_eq!(g.queued_len(key), 0);
+        }
     }
 }

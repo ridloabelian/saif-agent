@@ -7,12 +7,13 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn resolve_path(raw: &str, cwd: &Path) -> PathBuf {
+fn resolve_path(raw: &str, cwd: &Path) -> Result<PathBuf, ToolError> {
     let p = Path::new(raw);
     if p.is_absolute() {
-        p.to_path_buf()
+        Ok(p.to_path_buf())
     } else {
-        cwd.join(p)
+        crate::env::ensure_existing_cwd(cwd)?;
+        Ok(cwd.join(p))
     }
 }
 
@@ -44,7 +45,7 @@ pub fn handle_read_file(args: &Value, ctx: &ToolContext) -> Result<String, ToolE
         .get("path")
         .and_then(|v| v.as_str())
         .ok_or_else(|| ToolError::InvalidArgs("missing 'path'".to_string()))?;
-    let path = resolve_path(path_str, &ctx.cwd);
+    let path = resolve_path(path_str, &ctx.cwd)?;
     let content = fs::read_to_string(&path)
         .map_err(|e| ToolError::Execution(format!("cannot read '{}': {e}", path.display())))?;
 
@@ -90,7 +91,7 @@ pub fn handle_write_file(args: &Value, ctx: &ToolContext) -> Result<String, Tool
         .get("content")
         .and_then(|v| v.as_str())
         .ok_or_else(|| ToolError::InvalidArgs("missing 'content'".to_string()))?;
-    let path = resolve_path(path_str, &ctx.cwd);
+    let path = resolve_path(path_str, &ctx.cwd)?;
     check_protected_write(&path, ctx)?;
 
     if let Some(parent) = path.parent() {
@@ -119,11 +120,12 @@ pub fn handle_patch(args: &Value, ctx: &ToolContext) -> Result<String, ToolError
             .ok_or_else(|| ToolError::InvalidArgs("missing 'patch'".to_string()))?;
         let ops = parse_v4a_patch(patch_text).map_err(ToolError::Execution)?;
         for op in &ops {
-            check_protected_write(&resolve_path(&op.file_path, &ctx.cwd), ctx)?;
+            check_protected_write(&resolve_path(&op.file_path, &ctx.cwd)?, ctx)?;
             if let Some(dest) = op.new_path.as_deref() {
-                check_protected_write(&resolve_path(dest, &ctx.cwd), ctx)?;
+                check_protected_write(&resolve_path(dest, &ctx.cwd)?, ctx)?;
             }
         }
+        crate::env::ensure_existing_cwd(&ctx.cwd)?;
         let applied = apply_v4a_operations(&ops, &ctx.cwd).map_err(ToolError::Execution)?;
         return Ok(json!({
             "success": true,
@@ -150,7 +152,7 @@ pub fn handle_patch(args: &Value, ctx: &ToolContext) -> Result<String, ToolError
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let path = resolve_path(path_str, &ctx.cwd);
+    let path = resolve_path(path_str, &ctx.cwd)?;
     check_protected_write(&path, ctx)?;
     let content = fs::read_to_string(&path)
         .map_err(|e| ToolError::Execution(format!("cannot read '{}': {e}", path.display())))?;
@@ -184,11 +186,13 @@ pub fn handle_search_files(args: &Value, ctx: &ToolContext) -> Result<String, To
         .get("target")
         .and_then(|v| v.as_str())
         .unwrap_or("content");
-    let root = args
-        .get("path")
-        .and_then(|v| v.as_str())
-        .map(|s| resolve_path(s, &ctx.cwd))
-        .unwrap_or_else(|| ctx.cwd.clone());
+    let root = match args.get("path").and_then(|v| v.as_str()) {
+        Some(s) => resolve_path(s, &ctx.cwd)?,
+        None => {
+            crate::env::ensure_existing_cwd(&ctx.cwd)?;
+            ctx.cwd.clone()
+        }
+    };
     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
 
     let re = Regex::new(pattern)
@@ -285,5 +289,28 @@ mod tests {
         handle_patch(&json!({ "mode": "patch", "patch": patch }), &ctx).unwrap();
         assert!(ctx.cwd.join("b.txt").exists());
         assert!(!ctx.cwd.join("a.txt").exists());
+    }
+
+    #[test]
+    fn deleted_cwd_blocks_relative_paths_but_allows_absolute_reads() {
+        let tmp = TempDir::new().unwrap();
+        let abs_file = tmp.path().join("existing.txt");
+        fs::write(&abs_file, "hello\n").unwrap();
+
+        let mut ctx = test_ctx(tmp.path(), false, SaifConfig::default());
+        let gone = tmp.path().join("gone-dir");
+        fs::create_dir(&gone).unwrap();
+        fs::remove_dir(&gone).unwrap();
+        ctx.cwd = gone;
+
+        let rel_err = handle_read_file(&json!({ "path": "rel.txt" }), &ctx).unwrap_err();
+        assert!(
+            rel_err.to_string().contains("no longer exists on disk"),
+            "{rel_err}"
+        );
+
+        let abs_out =
+            handle_read_file(&json!({ "path": abs_file.to_string_lossy() }), &ctx).unwrap();
+        assert!(abs_out.contains("hello"), "{abs_out}");
     }
 }

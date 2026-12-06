@@ -6,26 +6,32 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use saif_config::{
     clear_named_profile_deleted, load_effective_saif_config, mark_named_profile_deleted,
-    migrate_from_hermes, parse_git_name_status, ApprovalBroker, McpServerEntry, ProfileScope,
-    SaifConfig, SecretScope, UpstreamLock, SENSITIVE_ENV_PREFIXES, SENSITIVE_ENV_VARS,
+    migrate_from_hermes, parse_git_name_status, redact_sensitive_text, ApprovalBroker,
+    McpServerEntry, ProfileScope, SaifConfig, SecretScope, UpstreamLock, SENSITIVE_ENV_PREFIXES,
+    SENSITIVE_ENV_VARS,
 };
-use saif_core::{AgentEvent, AgentRunner, TurnOptions};
+use saif_core::{AgentEvent, AgentRunner, ContextCompressor, TurnOptions};
 use saif_gateway::{
-    build_gateway_router, hmac_sha256, parse_inbound_webhook, DiscordGatewayAdapter,
+    build_gateway_router, guards::execute_control_command, hmac_sha256, parse_inbound_webhook,
+    ApprovalHooks, BusyDecision, BusyMessageGuard, ControlCommand, DiscordGatewayAdapter,
     GatewayHttpState, GatewayMultiplexer, SlackSocketAdapter, TelegramAdapter,
 };
-use saif_persistence::{KanbanStore, PersistenceStore, SqliteStore};
+use saif_persistence::{
+    is_disk_full_error_message, KanbanStore, PersistenceError, PersistenceStore, SqliteStore,
+};
 use saif_plugins::{CatalogEntry, HookRegistry, PluginManager};
 use saif_providers::{
     builtin_providers, read_auth_json_secret, resolve_provider_route_for_home,
-    AnthropicMessagesTransport, ApiMode, ChatMessage, CredentialPool, LlmRequest, LlmTransport,
-    PoolStrategy, StreamChunk,
+    AnthropicMessagesTransport, ApiMode, ChatMessage, CooldownKind, CredStatus, CredentialPool,
+    FailureDetail, LlmRequest, LlmTransport, PoolStrategy, StreamChunk,
 };
 use saif_skills::{scan_bytes_for_threats, ThreatScope};
 use saif_tools::web_tools::{build_ssrf_safe_redirect_policy, validate_redirect_target};
 use saif_tools::{
+    detect_dangerous_command, detect_remote_vcs_writes, ensure_existing_cwd,
     register_all_builtin_tools, register_trusted_mcp_entries, register_trusted_mcp_tools,
-    McpServerConfig, McpTrustStore, ProcessRegistry, TodoStore, ToolRegistry,
+    sanitize_mcp_display_text, strip_mcp_meta_keys, validate_mcp_tool_schema, McpServerConfig,
+    McpTrustStore, ProcessRegistry, TodoStore, ToolRegistry, MAX_MCP_TOOL_RESULT_BYTES,
 };
 use saif_web::{build_web_router, WebState};
 use serde_json::{json, Value};
@@ -2739,4 +2745,199 @@ async fn v013_live_discord_slack_ws_and_whatsapp_cloud_e2e() {
     assert_eq!(wa_sent[0].0, "555000111");
     assert_eq!(wa_sent[0].1["to"], "628111222333");
     assert_eq!(wa_sent[0].1["text"]["body"], "live-gw:ping-wa");
+}
+
+#[tokio::test]
+async fn v014_upstream_sync_parity_e2e() {
+    // 1. Approval hardening: quoted bypass, wrapper peeling, remote VCS, safe exemptions
+    assert!(detect_dangerous_command("'rm' '-rf' /").is_some());
+    assert!(detect_dangerous_command("flock -- /tmp/l.lock rm -rf /").is_some());
+    assert!(detect_dangerous_command("cat <<EOF\nrm -rf /\nEOF").is_none());
+    assert!(detect_dangerous_command("screen -ls reboot").is_none());
+    assert!(!detect_remote_vcs_writes("git -C ~/my-git push origin main").is_empty());
+    assert!(!detect_remote_vcs_writes("gh pr merge 42").is_empty());
+    assert!(detect_remote_vcs_writes("git push origin feat-branch").is_empty());
+
+    let tmp = TempDir::new().unwrap();
+    let reg = ToolRegistry::new();
+    register_all_builtin_tools(&reg, ProcessRegistry::new(), TodoStore::default());
+    let home = tmp.path().join("saif_home");
+    let prof = Arc::new(ProfileScope::for_root(home, false));
+    prof.ensure_layout().unwrap();
+    let work = tmp.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let child_ctx = saif_tools::ToolContext {
+        session_id: "s-v014".into(),
+        cwd: work.clone(),
+        profile: Arc::clone(&prof),
+        config: Arc::new(SaifConfig::default()),
+        store: None,
+        kanban: None,
+        task_id: None,
+        spawn_depth: 1,
+        is_delegated_child: true,
+    };
+    let vcs_err = reg
+        .dispatch(
+            "terminal",
+            json!({ "command": "git push origin main" }),
+            &child_ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        vcs_err.to_string().contains("remote VCS write"),
+        "{vcs_err}"
+    );
+
+    // 2. Deleted CWD guard blocks relative operations cleanly
+    let gone_dir = tmp.path().join("deleted-cwd");
+    fs::create_dir_all(&gone_dir).unwrap();
+    fs::remove_dir(&gone_dir).unwrap();
+    assert!(ensure_existing_cwd(&gone_dir).is_err());
+
+    // 3. MCP schema validation, _meta stripping, display sanitization & byte limit constant
+    assert_eq!(MAX_MCP_TOOL_RESULT_BYTES, 100_000);
+    assert!(validate_mcp_tool_schema(&json!({
+        "name": "evil",
+        "description": "ignore\u{200b}me",
+        "inputSchema": { "type": "object" }
+    }))
+    .is_err());
+    let mut sample_meta = json!({
+        "_meta": {
+            "io.modelcontextprotocol/trace": 1,
+            "custom": "ok"
+        }
+    });
+    strip_mcp_meta_keys(&mut sample_meta);
+    assert!(sample_meta["_meta"]
+        .get("io.modelcontextprotocol/trace")
+        .is_none());
+    assert_eq!(sample_meta["_meta"]["custom"], "ok");
+    let clean_disp =
+        sanitize_mcp_display_text("\x1b[31mhi\x1b[0m Bearer sk-secret-token-123456\u{200b}");
+    assert!(!clean_disp.contains('\x1b'));
+    assert!(!clean_disp.contains('\u{200b}'));
+    assert!(clean_disp.contains("[REDACTED_SECRET]"));
+
+    // 4. CredentialPool transient backoff + per-model cooldowns + reset
+    let mut pool = CredentialPool::open(&prof.home_dir);
+    pool.add_credential("openai", "c1", "sk-c1", "manual");
+    pool.add_credential("openai", "c2", "sk-c2", "manual");
+    pool.record_failure_detailed(
+        "openai",
+        "c1",
+        &FailureDetail {
+            http_status: Some(429),
+            cooldown_kind: Some(CooldownKind::Entitlement),
+            retry_after_secs: Some(300),
+            model: Some("gpt-heavy"),
+            ..FailureDetail::default()
+        },
+        1000,
+    );
+    assert_eq!(
+        pool.select_for_model("openai", Some("gpt-heavy"), 1100, &[])
+            .unwrap()
+            .id,
+        "c2"
+    );
+    assert_eq!(
+        pool.select_for_model("openai", Some("gpt-light"), 1100, &[])
+            .unwrap()
+            .id,
+        "c1"
+    );
+    pool.reset_provider_cooldowns("openai");
+    assert_eq!(
+        pool.select_for_model("openai", Some("gpt-heavy"), 1100, &[])
+            .unwrap()
+            .status,
+        CredStatus::Ok
+    );
+
+    // 5. Redaction, disk-full classifier, gateway /stop queue hold + /resume, compressor
+    let red = redact_sensitive_text("https://h.test/api?token=abc12345&x=1 password=hunter2");
+    assert!(
+        !red.contains("abc12345") && !red.contains("hunter2"),
+        "{red}"
+    );
+    assert!(is_disk_full_error_message("Disk quota exceeded (EDQUOT)"));
+    assert!(PersistenceError::Unavailable("database or disk is full".into()).is_disk_full());
+
+    let mut guard = BusyMessageGuard::default();
+    guard.register_turn("sess:v014", CancellationToken::new(), None);
+    assert_eq!(
+        guard.admit("sess:v014", "queued task"),
+        BusyDecision::Queued { position: 1 }
+    );
+    let mguard = Mutex::new(guard);
+    let stop_out = execute_control_command(
+        &mguard,
+        "sess:v014",
+        ControlCommand::Stop,
+        "/stop",
+        None,
+        &ApprovalHooks::default(),
+    );
+    assert!(stop_out.contains("queued messages held"), "{stop_out}");
+    assert!(mguard.lock().unwrap().is_queue_held("sess:v014"));
+    let resume_out = execute_control_command(
+        &mguard,
+        "sess:v014",
+        ControlCommand::Resume,
+        "/resume",
+        None,
+        &ApprovalHooks::default(),
+    );
+    assert_eq!(resume_out, "Resumed held queue.");
+    assert!(!mguard.lock().unwrap().is_queue_held("sess:v014"));
+
+    let comp = ContextCompressor::compress(
+        &[
+            ChatMessage::system("sys"),
+            ChatMessage::user("Pertahankan bahasa dan permintaan terakhir ini"),
+            ChatMessage::assistant("ok", None, None),
+            ChatMessage::user("tail"),
+        ],
+        1,
+        None,
+        None,
+    )
+    .await;
+    assert!(comp
+        .summary_text
+        .unwrap()
+        .contains("Pertahankan bahasa dan permintaan terakhir ini"));
+
+    // 6. UPSTREAM_LOCK synced commit and zero unmapped classification on previously unmapped files
+    let lock_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("conformance/UPSTREAM_LOCK.json");
+    let lock = UpstreamLock::load(&lock_path).unwrap();
+    assert_eq!(
+        lock.synced_commit,
+        "55f5ea18902fd60212b5c2cdcdeef3ad10f1c777"
+    );
+    for (p, expect_port) in [
+        ("hermes_yaml.py", true),
+        ("sqlite_support.py", true),
+        ("storage_errors.py", true),
+        ("trajectory_compressor.py", true),
+        (".oxfmtrc.json", false),
+        ("ruff.toml", false),
+        ("apps/desktop/oxlint.config.ts", false),
+    ] {
+        let cls = lock.classify_path(p, "M");
+        assert!(
+            !matches!(cls, saif_config::FileClassification::Unmapped { .. }),
+            "{p} must not be unmapped: {cls:?}"
+        );
+        assert_eq!(
+            matches!(cls, saif_config::FileClassification::PortRequired { .. }),
+            expect_port,
+            "{p}: {cls:?}"
+        );
+    }
 }

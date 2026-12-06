@@ -169,6 +169,7 @@ pub async fn handle_execute_code(
     ctx: &ToolContext,
     registry: &ToolRegistry,
 ) -> Result<String, ToolError> {
+    crate::env::ensure_existing_cwd(&ctx.cwd)?;
     let code = args
         .get("code")
         .and_then(|v| v.as_str())
@@ -553,5 +554,22 @@ mod tests {
         assert!(!stdout.contains("sk-ZZ"), "secret prefix leaked");
         assert!(!stdout.contains("ZZZZZZZZ"), "secret body leaked");
         assert_eq!(v["metadata"]["stdout_truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn execute_code_rejects_deleted_cwd() {
+        let tmp = TempDir::new().unwrap();
+        let mut ctx = test_ctx(tmp.path(), false, SaifConfig::default());
+        let gone = tmp.path().join("gone-work");
+        fs::create_dir(&gone).unwrap();
+        fs::remove_dir(&gone).unwrap();
+        ctx.cwd = gone;
+        let err = handle_execute_code(&json!({ "code": "print(1)" }), &ctx, &ToolRegistry::new())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no longer exists on disk"),
+            "{err}"
+        );
     }
 }

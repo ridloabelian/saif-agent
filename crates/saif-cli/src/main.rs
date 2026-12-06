@@ -1024,7 +1024,8 @@ async fn main() -> anyhow::Result<()> {
                             .map(str::trim)
                             .filter(|u| !u.is_empty())
                             .unwrap_or(&entry.command);
-                        println!("{name}\t{target}\ttrusted={}", store.is_trusted(name));
+                        let safe_target = saif_config::redact_sensitive_text(target);
+                        println!("{name}\t{safe_target}\ttrusted={}", store.is_trusted(name));
                     }
                 }
                 McpAction::Trust { server_name } => {

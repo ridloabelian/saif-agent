@@ -37,8 +37,8 @@
         <strong>Saif Agent (<code>saif-agent</code>)</strong> is an independent <strong>100% pure-Rust autonomous self-improving AI agent</strong> engineered for single-binary speed, deterministic memory safety, and zero interpreter overhead — while preserving seamless compatibility with the Hermes agent ecosystem (<code>~/.saif</code>, <code>saif migrate --from-hermes</code>, skills, and multi-profile isolation).
       </p>
       <ul>
-        <li><strong>Single Static Binaries</strong> — Compiles cleanly to <code>saif</code> (<code>16 MB</code>) and <code>saif-acp</code> (<code>11 MB</code>) with bundled SQLite FTS5, <code>rustls</code> TLS, and an embedded <code>228 KB</code> WASM dashboard.</li>
-        <li><strong>Verified Behavioral Parity</strong> — Tested against <strong>130 golden oracle vectors</strong> across 10 <code>.jsonl</code> suites and <strong>204 automated E2E &amp; unit tests</strong> with zero compiler warnings.</li>
+        <li><strong>Single Static Binaries</strong> — Compiles cleanly to <code>saif</code> (<code>16 MB</code>) and <code>saif-acp</code> (<code>12 MB</code>) with bundled SQLite FTS5, <code>rustls</code> TLS, and an embedded <code>228 KB</code> WASM dashboard.</li>
+        <li><strong>Verified Behavioral Parity</strong> — Tested against <strong>150 golden oracle vectors</strong> across 10 <code>.jsonl</code> suites and <strong>224 automated E2E &amp; unit tests</strong> with zero compiler warnings.</li>
         <li><strong>Continuous Upstream Tracking</strong> — Classifies upstream diffs automatically via <code>conformance/UPSTREAM_LOCK.json</code> and <code>saif upstream diff --port-only</code>.</li>
       </ul>
     </td>
@@ -209,7 +209,7 @@ saif migrate --from-hermes --dry-run
 | `saif-web` | `axum` REST/WS (real-time streaming, `approval.required`/`approval.resolve`, `turn.cancel`, CSP, 404 fallback, `/assets/saif_web_ui.wasm`) + POSIX PTY bridge + multi-tab pure-Rust/WASM dashboard host |
 | `saif-acp` | Native Agent Client Protocol stdio server (`saif-acp`) |
 | `saif-cli` | Unified `saif` CLI &amp; REPL binary (`auth`, `batch`, `gateway`, `profile`, `cron`, `kanban`, `migrate`, `dashboard`, `serve`, `upstream`) |
-| `saif-conformance` | `130` golden oracle cases (`conformance/cases/*.jsonl`) + Waves 1–6, Phases 1–7, &amp; `v0.1.3` runtime E2E suites |
+| `saif-conformance` | `150` golden oracle cases (`conformance/cases/*.jsonl`) + Waves 1–6, Phases 1–7, `v0.1.3`, &amp; `v0.1.4` runtime E2E suites |
 | `apps/saif-web-ui` | Pure-Rust `wasm32-unknown-unknown` UI crate with linear-memory FFI (`saif_ui_feed_pty`, `saif_ui_apply_event`), `TerminalScreenBuffer` &amp; `\x1b[RESIZE:<cols>;<rows>]` control frames |
 | `apps/saif-desktop` | Pure-Rust Tauri v2 Desktop shell (`build.rs`, `ServeSidecarConfig`, detached `gateway run`, SHA-256 updater check) |
 

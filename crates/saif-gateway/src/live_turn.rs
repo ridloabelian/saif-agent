@@ -1,6 +1,6 @@
 use crate::guards::{
     execute_control_command, register_approval_notifier, ApprovalHooks, BusyDecision,
-    BusyMessageGuard,
+    BusyMessageGuard, ControlCommand,
 };
 use crate::identity::RoutingIdentity;
 use crate::platforms::chunk_for_platform;
@@ -274,6 +274,77 @@ async fn deliver_slack(
     }
 }
 
+struct LiveTurnLoopParams {
+    transport: ChatTransport,
+    session_key: String,
+    guard: Arc<Mutex<BusyMessageGuard>>,
+    agent: AgentRunner,
+    cwd: PathBuf,
+    home_dir: Option<PathBuf>,
+    approval_hooks: ApprovalHooks,
+    shutdown: CancellationToken,
+}
+
+fn spawn_live_turn_loop(params: LiveTurnLoopParams, first_prompt: String) {
+    let active_scope = ProfileScope::current();
+    tokio::spawn(async move {
+        let run_loop = async move {
+            let mut next_prompt = Some(first_prompt);
+            while let Some(prompt_text) = next_prompt {
+                if params.shutdown.is_cancelled() {
+                    if let Ok(mut g) = params.guard.lock() {
+                        let _ = g.mark_idle(&params.session_key);
+                    }
+                    break;
+                }
+                let cancel = params.shutdown.child_token();
+                let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
+                let active_sid = {
+                    let Ok(mut g) = params.guard.lock() else {
+                        break;
+                    };
+                    g.register_turn(&params.session_key, cancel.clone(), Some(steer_tx));
+                    g.effective_session_id(&params.session_key)
+                };
+
+                run_single_live_turn(
+                    &params.transport,
+                    &params.agent,
+                    &params.cwd,
+                    &active_sid,
+                    &prompt_text,
+                    cancel,
+                    &mut steer_rx,
+                    params.home_dir.as_deref(),
+                    &params.approval_hooks,
+                )
+                .await;
+
+                next_prompt = {
+                    let Ok(mut g) = params.guard.lock() else {
+                        break;
+                    };
+                    if g.is_queue_held(&params.session_key) {
+                        g.mark_turn_finished_keep_queue(&params.session_key);
+                        None
+                    } else if let Some(q) = g.pop_next_queued(&params.session_key) {
+                        Some(q)
+                    } else {
+                        let _ = g.mark_idle(&params.session_key);
+                        None
+                    }
+                };
+            }
+        };
+
+        if let Some(scope) = active_scope {
+            ProfileScope::run_scoped(scope, run_loop).await;
+        } else {
+            run_loop.await;
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_inbound_text(
     transport: ChatTransport,
@@ -332,67 +403,50 @@ pub(crate) async fn dispatch_inbound_text(
                     );
                 }
             }
+            if cmd == ControlCommand::Resume {
+                let resumed = guard.lock().ok().and_then(|mut g| {
+                    if g.is_active(&identity.session_key) {
+                        None
+                    } else {
+                        let next_q = g.pop_next_queued(&identity.session_key)?;
+                        g.mark_active(&identity.session_key);
+                        Some(next_q)
+                    }
+                });
+                if let Some(first_prompt) = resumed {
+                    spawn_live_turn_loop(
+                        LiveTurnLoopParams {
+                            transport,
+                            session_key: identity.session_key,
+                            guard,
+                            agent,
+                            cwd,
+                            home_dir,
+                            approval_hooks,
+                            shutdown,
+                        },
+                        first_prompt,
+                    );
+                }
+            }
             return;
         }
         BusyDecision::ExecuteImmediately => {}
     }
 
-    let active_scope = ProfileScope::current();
-    let session_key = identity.session_key;
-
-    tokio::spawn(async move {
-        let run_loop = async move {
-            let mut next_prompt = Some(text);
-            while let Some(prompt_text) = next_prompt {
-                if shutdown.is_cancelled() {
-                    if let Ok(mut g) = guard.lock() {
-                        let _ = g.mark_idle(&session_key);
-                    }
-                    break;
-                }
-                let cancel = shutdown.child_token();
-                let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
-                let active_sid = {
-                    let Ok(mut g) = guard.lock() else {
-                        break;
-                    };
-                    g.register_turn(&session_key, cancel.clone(), Some(steer_tx));
-                    g.effective_session_id(&session_key)
-                };
-
-                run_single_live_turn(
-                    &transport,
-                    &agent,
-                    &cwd,
-                    &active_sid,
-                    &prompt_text,
-                    cancel,
-                    &mut steer_rx,
-                    home_dir.as_deref(),
-                    &approval_hooks,
-                )
-                .await;
-
-                next_prompt = {
-                    let Ok(mut g) = guard.lock() else {
-                        break;
-                    };
-                    if let Some(q) = g.pop_next_queued(&session_key) {
-                        Some(q)
-                    } else {
-                        let _ = g.mark_idle(&session_key);
-                        None
-                    }
-                };
-            }
-        };
-
-        if let Some(scope) = active_scope {
-            ProfileScope::run_scoped(scope, run_loop).await;
-        } else {
-            run_loop.await;
-        }
-    });
+    spawn_live_turn_loop(
+        LiveTurnLoopParams {
+            transport,
+            session_key: identity.session_key,
+            guard,
+            agent,
+            cwd,
+            home_dir,
+            approval_hooks,
+            shutdown,
+        },
+        text,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

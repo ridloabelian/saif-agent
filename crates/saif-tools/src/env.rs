@@ -30,6 +30,18 @@ pub trait ExecutionEnvironment: Send + Sync {
     ) -> Result<ExecResult, ToolError>;
 }
 
+/// Verify `cwd` still exists as a directory on disk before running tools against it.
+pub fn ensure_existing_cwd(cwd: &Path) -> Result<(), ToolError> {
+    if cwd.is_dir() {
+        Ok(())
+    } else {
+        Err(ToolError::Execution(format!(
+            "working directory '{}' no longer exists on disk; specify an existing absolute path or workdir",
+            cwd.display()
+        )))
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct LocalEnv;
 
@@ -46,6 +58,7 @@ impl ExecutionEnvironment for LocalEnv {
         env_vars: &BTreeMap<String, String>,
         timeout: Duration,
     ) -> Result<ExecResult, ToolError> {
+        ensure_existing_cwd(cwd)?;
         let mut cmd = if cfg!(windows) {
             let mut c = Command::new("cmd");
             c.args(["/C", command]);
@@ -103,9 +116,10 @@ fn docker_env_flags(env_vars: &BTreeMap<String, String>) -> Vec<String> {
     flags
 }
 
-fn docker_args(
+fn docker_args_named(
     image: &str,
     container: Option<&str>,
+    run_name: Option<&str>,
     command: &str,
     cwd: &Path,
     env_vars: &BTreeMap<String, String>,
@@ -121,10 +135,11 @@ fn docker_args(
             command.to_string(),
         ]);
     } else {
+        args.extend(["run".to_string(), "--rm".to_string(), "-i".to_string()]);
+        if let Some(name) = run_name {
+            args.extend(["--name".to_string(), name.to_string()]);
+        }
         args.extend([
-            "run".to_string(),
-            "--rm".to_string(),
-            "-i".to_string(),
             "-v".to_string(),
             format!("{}:/workspace", cwd.display()),
             "-w".to_string(),
@@ -139,6 +154,36 @@ fn docker_args(
         ]);
     }
     args
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn docker_args(
+    image: &str,
+    container: Option<&str>,
+    command: &str,
+    cwd: &Path,
+    env_vars: &BTreeMap<String, String>,
+) -> Vec<String> {
+    docker_args_named(image, container, None, command, cwd, env_vars)
+}
+
+fn docker_cleanup_args(container_name: &str) -> Vec<String> {
+    vec![
+        "rm".to_string(),
+        "-f".to_string(),
+        "-v".to_string(),
+        container_name.to_string(),
+    ]
+}
+
+async fn cleanup_ephemeral_docker_container(container_name: &str) {
+    let mut cmd = Command::new("docker");
+    cmd.args(docker_cleanup_args(container_name))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await;
 }
 
 /// POSIX single-quote a value for safe interpolation into a remote shell command line.
@@ -175,10 +220,15 @@ impl ExecutionEnvironment for DockerEnv {
         env_vars: &BTreeMap<String, String>,
         timeout: Duration,
     ) -> Result<ExecResult, ToolError> {
+        let ephemeral_name = self
+            .container_name
+            .is_none()
+            .then(|| format!("saif-run-{}", &Uuid::new_v4().to_string()[..8]));
         let mut cmd = Command::new("docker");
-        cmd.args(docker_args(
+        cmd.args(docker_args_named(
             &self.image,
             self.container_name.as_deref(),
+            ephemeral_name.as_deref(),
             command,
             cwd,
             env_vars,
@@ -189,9 +239,15 @@ impl ExecutionEnvironment for DockerEnv {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let child = cmd
-            .spawn()
-            .map_err(|e| ToolError::Execution(format!("docker spawn failed: {e}")))?;
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(name) = ephemeral_name.as_deref() {
+                    cleanup_ephemeral_docker_container(name).await;
+                }
+                return Err(ToolError::Execution(format!("docker spawn failed: {e}")));
+            }
+        };
         match tokio::time::timeout(timeout, child.wait_with_output()).await {
             Ok(Ok(out)) => Ok(ExecResult {
                 exit_code: out.status.code().unwrap_or(-1),
@@ -199,13 +255,23 @@ impl ExecutionEnvironment for DockerEnv {
                 stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
                 timed_out: false,
             }),
-            Ok(Err(e)) => Err(ToolError::Execution(format!("docker wait failed: {e}"))),
-            Err(_) => Ok(ExecResult {
-                exit_code: 124,
-                stdout: String::new(),
-                stderr: "docker command timed out".to_string(),
-                timed_out: true,
-            }),
+            Ok(Err(e)) => {
+                if let Some(name) = ephemeral_name.as_deref() {
+                    cleanup_ephemeral_docker_container(name).await;
+                }
+                Err(ToolError::Execution(format!("docker wait failed: {e}")))
+            }
+            Err(_) => {
+                if let Some(name) = ephemeral_name.as_deref() {
+                    cleanup_ephemeral_docker_container(name).await;
+                }
+                Ok(ExecResult {
+                    exit_code: 124,
+                    stdout: String::new(),
+                    stderr: "docker command timed out".to_string(),
+                    timed_out: true,
+                })
+            }
         }
     }
 }
@@ -576,5 +642,40 @@ mod tests {
             .unwrap();
         assert!(res.timed_out);
         assert_eq!(res.exit_code, 124);
+    }
+
+    #[test]
+    fn docker_ephemeral_run_names_container_and_cleans_volumes() {
+        let args = docker_args_named(
+            "alpine:latest",
+            None,
+            Some("saif-run-1234"),
+            "echo ok",
+            Path::new("/w"),
+            &BTreeMap::new(),
+        );
+        assert!(args.contains(&"--rm".to_string()));
+        let name_pos = args.iter().position(|a| a == "--name").unwrap();
+        assert_eq!(args[name_pos + 1], "saif-run-1234");
+        assert_eq!(
+            docker_cleanup_args("saif-run-1234"),
+            vec!["rm", "-f", "-v", "saif-run-1234"]
+        );
+    }
+
+    #[tokio::test]
+    async fn local_env_rejects_deleted_cwd_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let gone = tmp.path().join("deleted-dir");
+        std::fs::create_dir(&gone).unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        let err = LocalEnv
+            .execute("echo hi", &gone, &sh_env(), Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no longer exists on disk"),
+            "{err}"
+        );
     }
 }

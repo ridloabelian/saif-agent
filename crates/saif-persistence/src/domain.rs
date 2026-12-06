@@ -18,6 +18,45 @@ pub enum PersistenceError {
     Unavailable(String),
 }
 
+const DISK_FULL_MARKERS: &[&str] = &[
+    "no space left on device",
+    "not enough space",
+    "database or disk is full",
+    "disk full",
+    "full disk",
+    "enospc",
+    "disk quota exceeded",
+    "edquot",
+];
+
+/// Classify wrapped error strings from SQLite, OS, or remote RPC layers as disk-full (`storage_errors.py`).
+pub fn is_disk_full_error_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    DISK_FULL_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Classify an `std::io::Error` as disk-full (`ENOSPC` / `EDQUOT` / `StorageFull` / message markers).
+pub fn is_disk_full_io_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::StorageFull {
+        return true;
+    }
+    if matches!(err.raw_os_error(), Some(28 | 122 | 69)) {
+        return true;
+    }
+    is_disk_full_error_message(&err.to_string())
+}
+
+impl PersistenceError {
+    pub fn is_disk_full(&self) -> bool {
+        if let Self::Sqlite(rusqlite::Error::SqliteFailure(err, _)) = self {
+            if err.code == rusqlite::ErrorCode::DiskFull {
+                return true;
+            }
+        }
+        is_disk_full_error_message(&self.to_string())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolCallRecord {
     pub id: String,
@@ -173,4 +212,37 @@ pub trait PersistenceStore: Send + Sync {
         model: &str,
         usage: &UsageTotals,
     ) -> Result<(), PersistenceError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_disk_full_and_quota_errors() {
+        assert!(is_disk_full_error_message("database or disk is full"));
+        assert!(is_disk_full_error_message(
+            "OSError: [Errno 122] Disk quota exceeded"
+        ));
+        assert!(is_disk_full_error_message("ENOSPC writing wal"));
+        assert!(!is_disk_full_error_message("database is locked"));
+
+        let enospc = std::io::Error::from_raw_os_error(28);
+        let edquot = std::io::Error::from_raw_os_error(122);
+        let other = std::io::Error::from_raw_os_error(2);
+        assert!(is_disk_full_io_error(&enospc));
+        assert!(is_disk_full_io_error(&edquot));
+        assert!(!is_disk_full_io_error(&other));
+
+        let sqlite_full = PersistenceError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DiskFull,
+                extended_code: 13,
+            },
+            None,
+        ));
+        assert!(sqlite_full.is_disk_full());
+        assert!(PersistenceError::Unavailable("Disk quota exceeded".into()).is_disk_full());
+        assert!(!PersistenceError::Unavailable("locked".into()).is_disk_full());
+    }
 }

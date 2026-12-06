@@ -1,5 +1,7 @@
 use crate::catalog::ResolvedRoute;
-use crate::credential_pool::{is_terminal_auth_reason, CredentialPool};
+use crate::credential_pool::{
+    is_terminal_auth_reason, CooldownKind, CredentialPool, FailureDetail,
+};
 use crate::types::{
     LlmRequest, LlmResponse, MessageRole, ProviderError, StreamChunk, ToolCall, UsageMetrics,
 };
@@ -638,13 +640,47 @@ pub async fn dispatch_completion(
 /// Short backoff between retries of a non-pooled rate-limited (429) request.
 const NON_POOLED_429_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
 
+fn classify_cooldown_kind(http_status: Option<u16>, body: &str) -> Option<CooldownKind> {
+    match http_status {
+        Some(401 | 403) => Some(CooldownKind::Auth),
+        Some(429) => {
+            let lower = body.to_ascii_lowercase();
+            if lower.contains("quota")
+                || lower.contains("insufficient_quota")
+                || lower.contains("billing")
+            {
+                Some(CooldownKind::Quota)
+            } else {
+                Some(CooldownKind::Transient)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_model_scoped_429(http_status: Option<u16>, body: &str) -> bool {
+    if http_status != Some(429) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("model")
+        && (lower.contains("rate_limit")
+            || lower.contains("limit")
+            || lower.contains("quota")
+            || lower.contains("entitlement")
+            || lower.contains("capacity")
+            || lower.contains("tier"))
+}
+
 /// Record the failure of the active credential (when pooled) and pick the next eligible pooled
 /// credential for the provider. The pool is opened, mutated, saved, and dropped synchronously so
 /// no pool state or file handle is ever held across `TransportRouter::dispatch`.
 fn rotate_pooled_credential(
     route: &ResolvedRoute,
     http_status: Option<u16>,
+    retry_after_secs: Option<u64>,
     body: &str,
+    req_model: Option<&str>,
     tried_ids: &mut Vec<String>,
 ) -> Option<crate::credential_pool::PooledCredential> {
     let home = route.saif_home.as_deref()?;
@@ -655,11 +691,22 @@ fn rotate_pooled_credential(
     let mut pool = CredentialPool::open(home);
     if let Some(cred_id) = route.pooled_credential_id.as_deref() {
         let reason = extract_terminal_reason(body);
-        pool.record_failure(
+        let kind = classify_cooldown_kind(http_status, body);
+        let scoped_model = if is_model_scoped_429(http_status, body) {
+            req_model
+        } else {
+            None
+        };
+        pool.record_failure_detailed(
             &route.provider_id,
             cred_id,
-            http_status,
-            reason.as_deref(),
+            &FailureDetail {
+                http_status,
+                reason: reason.as_deref(),
+                cooldown_kind: kind,
+                retry_after_secs,
+                model: scoped_model,
+            },
             now_epoch,
         );
         if !tried_ids.iter().any(|id| id == cred_id) {
@@ -675,7 +722,7 @@ fn rotate_pooled_credential(
             }
         }
     }
-    let next = pool.select_excluding(&route.provider_id, now_epoch, tried_ids);
+    let next = pool.select_for_model(&route.provider_id, req_model, now_epoch, tried_ids);
     let _ = pool.save();
     if let Some(cred) = &next {
         tried_ids.push(cred.id.clone());
@@ -712,21 +759,32 @@ pub async fn dispatch_completion_with_failover(
             Err(err) => err,
         };
         attempt += 1;
-        let fail_info: Option<(Option<u16>, String)> = match &err {
-            ProviderError::RateLimited { body, .. } => Some((Some(429), body.clone())),
+        let fail_info: Option<(Option<u16>, Option<u64>, String)> = match &err {
+            ProviderError::RateLimited {
+                retry_after_secs,
+                body,
+            } => Some((Some(429), *retry_after_secs, body.clone())),
             ProviderError::ApiStatus { status, body } if *status == 401 || *status == 403 => {
-                Some((Some(*status), body.clone()))
+                Some((Some(*status), None, body.clone()))
             }
             _ => None,
         };
-        let Some((http_status, body)) = fail_info else {
+        let Some((http_status, retry_after_secs, body)) = fail_info else {
             return Err(err);
         };
 
         // Always record the failure / pick the next row so cooldowns persist even on the last
         // attempt.
         let was_pooled = active_route.pooled_credential_id.is_some();
-        let next = rotate_pooled_credential(&active_route, http_status, &body, &mut tried_ids);
+        let req_model = Some(request.model.as_str()).filter(|m| !m.trim().is_empty());
+        let next = rotate_pooled_credential(
+            &active_route,
+            http_status,
+            retry_after_secs,
+            &body,
+            req_model,
+            &mut tried_ids,
+        );
 
         if attempt >= attempts_limit {
             return Err(err);

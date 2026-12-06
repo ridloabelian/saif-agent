@@ -20,8 +20,8 @@ use saif_skills::{
     parse_frontmatter, scan_for_threats, ThreatScope,
 };
 use saif_tools::{
-    config_bool, fuzzy_find_and_replace, parse_v4a_patch, truncate_stdout_bytes,
-    tts_response_format_from_path,
+    config_bool, detect_dangerous_command, detect_remote_vcs_writes, fuzzy_find_and_replace,
+    parse_v4a_patch, truncate_stdout_bytes, tts_response_format_from_path,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -523,7 +523,7 @@ fn replay_media_exec_helpers_oracle() {
 #[test]
 fn replay_upstream_parity_guards_oracle() {
     let cases = load_jsonl("upstream_parity_guards.jsonl");
-    assert_eq!(cases.len(), 22);
+    assert_eq!(cases.len(), 42);
 
     let lock_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -588,6 +588,21 @@ fn replay_upstream_parity_guards_oracle() {
                     got_sub.as_deref(),
                     case["expected_subsystem"].as_str(),
                     "subsystem mismatch for {name}"
+                );
+            }
+            "approval_guard" => {
+                let cmd = case["command"].as_str().unwrap();
+                let got_dangerous = detect_dangerous_command(cmd).is_some();
+                let got_remote = !detect_remote_vcs_writes(cmd).is_empty();
+                assert_eq!(
+                    got_dangerous,
+                    case["expect_dangerous"].as_bool().unwrap(),
+                    "dangerous mismatch for {name}"
+                );
+                assert_eq!(
+                    got_remote,
+                    case["expect_remote_vcs"].as_bool().unwrap(),
+                    "remote_vcs mismatch for {name}"
                 );
             }
             other => panic!("unexpected upstream guard op {other}"),

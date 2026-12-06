@@ -5,8 +5,9 @@ pub mod schema;
 pub mod sqlite;
 
 pub use domain::{
-    AdmissionIntent, AdmissionStatus, MessageRecord, PersistenceError, PersistenceStore, SearchHit,
-    SessionRecord, SessionSummary, ToolCallRecord, UsageTotals,
+    is_disk_full_error_message, is_disk_full_io_error, AdmissionIntent, AdmissionStatus,
+    MessageRecord, PersistenceError, PersistenceStore, SearchHit, SessionRecord, SessionSummary,
+    ToolCallRecord, UsageTotals,
 };
 pub use kanban::{
     KanbanComment, KanbanStore, KanbanTask, TaskStatus, KANBAN_TERMINAL_PROVIDER_EXIT_CODE,

@@ -57,7 +57,8 @@ pub use browser::{
     VaultLoginItem,
 };
 pub use builtin_tools::{
-    register_all_builtin_tools, register_all_builtin_tools_with_cdp, TodoItem, TodoStore,
+    detect_dangerous_command, detect_remote_vcs_writes, register_all_builtin_tools,
+    register_all_builtin_tools_with_cdp, TodoItem, TodoStore,
 };
 pub use cloud_env::{DaytonaEnv, ModalEnv, SnapshotLedger, VercelSandboxEnv};
 pub use code_exec::{
@@ -66,12 +67,14 @@ pub use code_exec::{
 };
 pub mod code_exec;
 pub use env::{
-    DockerEnv, ExecResult, ExecutionEnvironment, LocalEnv, ProcessEntry, ProcessRegistry, SshEnv,
+    ensure_existing_cwd, DockerEnv, ExecResult, ExecutionEnvironment, LocalEnv, ProcessEntry,
+    ProcessRegistry, SshEnv,
 };
 pub use fuzzy_match::{fuzzy_find_and_replace, FuzzyReplaceResult};
 pub use mcp::{
     register_trusted_mcp_endpoints, register_trusted_mcp_entries, register_trusted_mcp_tools,
-    McpClient, McpEndpointConfig, McpHttpClient, McpServerConfig, McpTrustStore,
+    sanitize_mcp_display_text, strip_mcp_meta_keys, validate_mcp_tool_schema, McpClient,
+    McpEndpointConfig, McpHttpClient, McpServerConfig, McpTrustStore, MAX_MCP_TOOL_RESULT_BYTES,
 };
 pub use media_tools::{
     enforce_byte_limit, tts_response_format_from_path, wrap_pcm_as_wav,
