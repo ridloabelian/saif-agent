@@ -3,7 +3,7 @@ use regex::Regex;
 use std::env;
 use std::fs;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use thiserror::Error;
 
@@ -70,9 +70,36 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+/// Normalize `.` and `..` path components lexically so retired-profile checks cannot be
+/// bypassed via unnormalized `profiles/other/../deleted_name` spellings.
+pub fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
 pub fn profile_tombstone_path(profile_home: &Path) -> PathBuf {
-    let parent = profile_home.parent().unwrap_or(profile_home);
-    let name = profile_home
+    let norm = normalize_lexical_path(profile_home);
+    let parent = norm.parent().unwrap_or(&norm);
+    let name = norm
         .file_name()
         .map(|s| s.to_os_string())
         .unwrap_or_default();
@@ -306,5 +333,27 @@ impl ProfileScope {
             fs::create_dir_all(dir)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn tombstone_guard_resolves_parent_traversal_components() {
+        let tmp = TempDir::new().unwrap();
+        let profiles = tmp.path().join("profiles");
+        let retired = profiles.join("alpha");
+        fs::create_dir_all(&retired).unwrap();
+        mark_named_profile_deleted(&retired).unwrap();
+
+        let traversed = profiles.join("nonexistent").join("..").join("alpha");
+        assert!(named_profile_is_deleted(&traversed));
+        assert_eq!(
+            profile_tombstone_path(&traversed),
+            profiles.join(DELETED_PROFILES_DIR).join("alpha")
+        );
     }
 }

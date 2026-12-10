@@ -85,6 +85,14 @@
 | Sandbox/CWD, Redaction, Storage, Gateway, Compressor | Docker `--name` + `docker rm -f -v` cleanup (`docker_cleanup_args`), `ensure_existing_cwd`, URL-query/truncated-quote/bare-KV redaction, `PersistenceError::is_disk_full`, `/stop` queue hold + `/resume`, & language-preserving `ContextCompressor` fallback | done | `saif-tools`, `saif-config`, `saif-persistence`, `saif-gateway`, `saif-core` |
 | Conformance & Upstream Lock Classifier | Classified all unmapped upstream paths (`unmapped_count == 0`), expanded `upstream_parity_guards.jsonl` (`22` -> `42`), added `approval_guard` oracle op & `v014_upstream_sync_parity_e2e` | done | `conformance/UPSTREAM_LOCK.json`, `crates/saif-conformance` |
 
+### Upstream Parity Sync (`55f5ea18902f` -> `8ef6c5a94388`)
+| Unit / Feature | Scope Delivered | Status | Notes |
+|---|---|---|---|
+| Embedded-IPv4 SSRF Guard | Unwrap IPv4-translated (`::ffff:0:0/96`), NAT64 well-known (`64:ff9b::/96`), NAT64 local-use (`64:ff9b:1::/48`), 6to4 (`2002::/16`), Teredo (`2001::/32`), IPv4-compatible (`::/96`), special-use IPv6 (`100::/64`, `2001:2::/48`, `2001:20::/28`, `fec0::/10`), and reject control chars | done | `crates/saif-tools/src/web_tools.rs` |
+| ANSI-C `$'...'` & Prompt Expansion Guard | Port `expand_ansi_c_quotes` (`\x`, `\u`, `\U`, `\0..7`, `\cX`, continuations) into `extract_detection_variants` and detect `${name@P}` / `PS4` prompt-string command execution | done | `crates/saif-tools/src/builtin_tools.rs` |
+| Pseudo-FS Write Guard & Tombstone Normalization | Block `/dev`, `/proc`, `/sys` writes/V4A patches (exempting `/dev/shm`) with pre-apply atomic validation (`#156063`), and normalize `..` in `profile_tombstone_path` | done | `crates/saif-tools/src/fs_tools.rs`, `crates/saif-config/src/profile.rs` |
+| Lockfile, Conformance & Scope ADR | Ignore `apps/docs/**`, `LICENSE`, `docker-compose.yml` (`unmapped_count == 0`); expand `upstream_parity_guards.jsonl` (`42` -> `56`, `164` total); document `gemini` + cloud/device boundary in `ADR-012` | done | `conformance/UPSTREAM_LOCK.json`, `crates/saif-conformance`, `rust/DECISIONS.md` |
+
 ## Verification & Benchmark Summary
 
 Verified after final `v0.1.4` edits on `rustc 1.100.1` (`20ddd0171 2026-11-25`) / `cargo 1.100.1` (`3acc79c0c 2026-11-05`):

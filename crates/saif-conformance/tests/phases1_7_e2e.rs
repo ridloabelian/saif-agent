@@ -2918,7 +2918,7 @@ async fn v014_upstream_sync_parity_e2e() {
     let lock = UpstreamLock::load(&lock_path).unwrap();
     assert_eq!(
         lock.synced_commit,
-        "55f5ea18902fd60212b5c2cdcdeef3ad10f1c777"
+        "8ef6c5a9438805b181b2939231b436cd51743a48"
     );
     for (p, expect_port) in [
         ("hermes_yaml.py", true),
@@ -2928,6 +2928,9 @@ async fn v014_upstream_sync_parity_e2e() {
         (".oxfmtrc.json", false),
         ("ruff.toml", false),
         ("apps/desktop/oxlint.config.ts", false),
+        ("apps/docs/content/index.mdx", false),
+        ("LICENSE", false),
+        ("docker-compose.yml", false),
     ] {
         let cls = lock.classify_path(p, "M");
         assert!(
@@ -2940,4 +2943,27 @@ async fn v014_upstream_sync_parity_e2e() {
             "{p}: {cls:?}"
         );
     }
+
+    // 7. Embedded-IPv4 SSRF (NAT64/6to4/Teredo/IPv4-translated), ANSI-C + @P}/PS4 approval,
+    // pseudo-filesystem write guard, and .. tombstone traversal parity.
+    assert!(saif_tools::web_tools::validate_public_url(
+        "http://[64:ff9b::169.254.169.254]/latest/meta-data",
+        false
+    )
+    .is_err());
+    assert!(
+        saif_tools::web_tools::validate_public_url("http://[64:ff9b::8.8.8.8]/", false).is_ok()
+    );
+    assert!(
+        saif_tools::web_tools::validate_public_url("http://[2002:7f00:0001::]/", false).is_err()
+    );
+    assert!(detect_dangerous_command(r"$'\x72\x6d' -rf /").is_some());
+    assert!(detect_dangerous_command(r"bash -c $'${a@\x50}'").is_some());
+    assert!(detect_dangerous_command(r#"export P"S4"='$(id)'"#).is_some());
+    assert!(saif_tools::is_pseudo_filesystem_write_path(
+        std::path::Path::new("/dev/sda")
+    ));
+    assert!(!saif_tools::is_pseudo_filesystem_write_path(
+        std::path::Path::new("/dev/shm/ok.txt")
+    ));
 }

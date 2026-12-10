@@ -70,6 +70,7 @@ pub use env::{
     ensure_existing_cwd, DockerEnv, ExecResult, ExecutionEnvironment, LocalEnv, ProcessEntry,
     ProcessRegistry, SshEnv,
 };
+pub use fs_tools::is_pseudo_filesystem_write_path;
 pub use fuzzy_match::{fuzzy_find_and_replace, FuzzyReplaceResult};
 pub use mcp::{
     register_trusted_mcp_endpoints, register_trusted_mcp_entries, register_trusted_mcp_tools,

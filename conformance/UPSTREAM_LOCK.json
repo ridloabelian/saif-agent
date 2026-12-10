@@ -2,9 +2,9 @@
   "schema_version": 1,
   "upstream_repo": "https://github.com/NousResearch/hermes-agent.git",
   "tracked_branch": "main",
-  "synced_commit": "55f5ea18902fd60212b5c2cdcdeef3ad10f1c777",
-  "synced_at": "2026-12-06T08:04:06.373328079+00:00",
-  "synced_subject": "Merge pull request #164842 from NousResearch/feat/hadesk-149-plugin-ws-tickets",
+  "synced_commit": "8ef6c5a9438805b181b2939231b436cd51743a48",
+  "synced_at": "2026-12-10T01:13:53.330456141+00:00",
+  "synced_subject": "fix(tests): give tui_gateway_server timing waits CI-load headroom",
   "ignore_globs": [
     "plugin-catalog/**",
     "contributors/**",
@@ -61,7 +61,10 @@
     "ruff.toml",
     "apps/desktop/eslint.config.mjs",
     "apps/desktop/oxlint.config.ts",
-    "apps/desktop/oxlint-plugins/**"
+    "apps/desktop/oxlint-plugins/**",
+    "apps/docs/**",
+    "LICENSE",
+    "docker-compose.yml"
   ],
   "runtime_specific_prefixes": [
     "hermes_cli/hermes_bootstrap",

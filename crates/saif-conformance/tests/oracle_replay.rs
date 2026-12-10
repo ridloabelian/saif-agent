@@ -21,7 +21,8 @@ use saif_skills::{
 };
 use saif_tools::{
     config_bool, detect_dangerous_command, detect_remote_vcs_writes, fuzzy_find_and_replace,
-    parse_v4a_patch, truncate_stdout_bytes, tts_response_format_from_path,
+    is_pseudo_filesystem_write_path, parse_v4a_patch, truncate_stdout_bytes,
+    tts_response_format_from_path, web_tools::validate_public_url,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -523,7 +524,7 @@ fn replay_media_exec_helpers_oracle() {
 #[test]
 fn replay_upstream_parity_guards_oracle() {
     let cases = load_jsonl("upstream_parity_guards.jsonl");
-    assert_eq!(cases.len(), 42);
+    assert_eq!(cases.len(), 56);
 
     let lock_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -603,6 +604,24 @@ fn replay_upstream_parity_guards_oracle() {
                     got_remote,
                     case["expect_remote_vcs"].as_bool().unwrap(),
                     "remote_vcs mismatch for {name}"
+                );
+            }
+            "url_guard" => {
+                let url = case["url"].as_str().unwrap();
+                let allow_private = case["allow_private"].as_bool().unwrap();
+                let res = validate_public_url(url, allow_private);
+                assert_eq!(
+                    res.is_ok(),
+                    case["expect_ok"].as_bool().unwrap(),
+                    "url_guard mismatch for {name}"
+                );
+            }
+            "pseudo_fs_write" => {
+                let p = std::path::Path::new(case["path"].as_str().unwrap());
+                assert_eq!(
+                    is_pseudo_filesystem_write_path(p),
+                    case["expect_blocked"].as_bool().unwrap(),
+                    "pseudo_fs_write mismatch for {name}"
                 );
             }
             other => panic!("unexpected upstream guard op {other}"),

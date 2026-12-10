@@ -17,8 +17,57 @@ fn resolve_path(raw: &str, cwd: &Path) -> Result<PathBuf, ToolError> {
     }
 }
 
-/// Guard writes to protected agent instruction / secret files (`tools/file_tools_write_guards.py`).
+/// Resolve the longest existing ancestor via `canonicalize` so symlinks into pseudo-filesystems
+/// cannot conceal `/dev`, `/proc`, or `/sys` write targets.
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let norm = saif_config::profile::normalize_lexical_path(path);
+    if let Ok(c) = norm.canonicalize() {
+        return c;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = norm.as_path();
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else { break };
+        if let Ok(mut base) = parent.canonicalize() {
+            for part in suffix.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cur = parent;
+    }
+    norm
+}
+
+fn check_pseudo_fs_candidate(norm: &Path) -> bool {
+    let s = norm.to_string_lossy();
+    if s == "/dev/shm" || s.starts_with("/dev/shm/") {
+        return false;
+    }
+    matches!(s.as_ref(), "/dev" | "/proc" | "/sys")
+        || s.starts_with("/dev/")
+        || s.starts_with("/proc/")
+        || s.starts_with("/sys/")
+}
+
+/// True when `target` mutates `/dev`, `/proc`, or `/sys` (exempting `/dev/shm` scratch tmpfs),
+/// matching Hermes `agent/file_safety.py::is_pseudo_filesystem_write_path`.
+pub fn is_pseudo_filesystem_write_path(target: &Path) -> bool {
+    let lexical = saif_config::profile::normalize_lexical_path(target);
+    let resolved = canonicalize_best_effort(&lexical);
+    check_pseudo_fs_candidate(&lexical) || check_pseudo_fs_candidate(&resolved)
+}
+
+/// Guard writes to pseudo-filesystems and protected agent instruction / secret files
+/// (`tools/file_tools_write_guards.py`, `agent/file_safety.py`).
 fn check_protected_write(target: &Path, ctx: &ToolContext) -> Result<(), ToolError> {
+    if is_pseudo_filesystem_write_path(target) {
+        return Err(ToolError::Execution(format!(
+            "Write guard blocked device or kernel pseudo-filesystem path: {} (use terminal if intentional)",
+            target.display()
+        )));
+    }
     let home = &ctx.profile.home_dir;
     let protected = [
         home.join(".env"),
@@ -312,5 +361,34 @@ mod tests {
         let abs_out =
             handle_read_file(&json!({ "path": abs_file.to_string_lossy() }), &ctx).unwrap();
         assert!(abs_out.contains("hello"), "{abs_out}");
+    }
+
+    #[test]
+    fn pseudo_filesystem_guard_blocks_dev_proc_sys_but_allows_dev_shm() {
+        assert!(is_pseudo_filesystem_write_path(Path::new("/dev/sda")));
+        assert!(is_pseudo_filesystem_write_path(Path::new(
+            "/dev/shm/../sda"
+        )));
+        assert!(is_pseudo_filesystem_write_path(Path::new(
+            "/proc/sys/kernel/hostname"
+        )));
+        assert!(is_pseudo_filesystem_write_path(Path::new(
+            "/sys/kernel/uevent_helper"
+        )));
+        assert!(!is_pseudo_filesystem_write_path(Path::new(
+            "/dev/shm/ok.txt"
+        )));
+
+        let tmp = TempDir::new().unwrap();
+        let ctx = test_ctx(tmp.path(), false, SaifConfig::default());
+        let err =
+            handle_write_file(&json!({ "path": "/dev/null", "content": "hi" }), &ctx).unwrap_err();
+        assert!(err.to_string().contains("pseudo-filesystem"), "{err}");
+
+        // Atomic V4A validation (#156063): an Add before a refused Move/Delete must not write anything.
+        let patch = "*** Begin Patch\n*** Add File: should_not_exist.txt\n+hi\n*** Move File: should_not_exist.txt -> /proc/1/mem\n*** End Patch";
+        let perr = handle_patch(&json!({ "mode": "patch", "patch": patch }), &ctx).unwrap_err();
+        assert!(perr.to_string().contains("pseudo-filesystem"), "{perr}");
+        assert!(!ctx.cwd.join("should_not_exist.txt").exists());
     }
 }

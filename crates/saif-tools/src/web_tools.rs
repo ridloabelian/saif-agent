@@ -2,7 +2,7 @@ use crate::registry::{ToolContext, ToolError};
 use regex::Regex;
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -14,33 +14,117 @@ fn html_tag_re() -> &'static Regex {
     })
 }
 
+fn is_forbidden_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+        || o[0] >= 240
+}
+
+fn rfc6052_ipv4(raw: u128, prefix_len: u8) -> Ipv4Addr {
+    if prefix_len == 96 {
+        return Ipv4Addr::from((raw & 0xFFFF_FFFF) as u32);
+    }
+    let without_u_octet = ((raw >> 64) << 56) | (raw & ((1u128 << 56) - 1));
+    Ipv4Addr::from(((without_u_octet >> (88 - prefix_len)) & 0xFFFF_FFFF) as u32)
+}
+
+/// Extract embedded IPv4 addresses carried inside IPv6 transition/tunneling wrappers
+/// (`utils/url_safety.py`: IPv4-mapped, IPv4-translated, NAT64 well-known/local-use,
+/// IPv4-compatible, 6to4, and Teredo).
+fn embedded_ipv4_readings(v6: Ipv6Addr) -> (Option<Ipv4Addr>, Vec<Ipv4Addr>) {
+    let segs = v6.segments();
+    let raw = u128::from(v6);
+
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return (Some(mapped), vec![mapped]);
+    }
+    // IPv4-translated `::ffff:0:0/96`
+    if segs[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+        let v4 = rfc6052_ipv4(raw, 96);
+        return (Some(v4), vec![v4]);
+    }
+    // RFC 6052 NAT64 well-known prefix `64:ff9b::/96`
+    if segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        let v4 = rfc6052_ipv4(raw, 96);
+        return (Some(v4), vec![v4]);
+    }
+
+    let mut readings = Vec::new();
+    // 6to4 `2002::/16`
+    if segs[0] == 0x2002 {
+        readings.push(Ipv4Addr::from(((segs[1] as u32) << 16) | (segs[2] as u32)));
+    }
+    // Teredo `2001:0000::/32` (server IPv4 + obfuscated client IPv4)
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        readings.push(Ipv4Addr::from(((segs[2] as u32) << 16) | (segs[3] as u32)));
+        readings.push(Ipv4Addr::from(
+            (((segs[6] as u32) << 16) | (segs[7] as u32)) ^ 0xFFFF_FFFF,
+        ));
+    }
+    // IPv4-compatible `::/96`
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] {
+        readings.push(rfc6052_ipv4(raw, 96));
+    }
+    // RFC 8215 NAT64 local-use `64:ff9b:1::/48` across all valid RFC 6052 prefix lengths
+    if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+        for plen in [48u8, 56, 64, 96] {
+            readings.push(rfc6052_ipv4(raw, plen));
+        }
+    }
+    (None, readings)
+}
+
+fn is_special_use_ipv6(v6: Ipv6Addr) -> bool {
+    let segs = v6.segments();
+    // Discard-only `100::/64`
+    (segs[0..4] == [0x0100, 0, 0, 0])
+        // Benchmarking `2001:2::/48`
+        || (segs[0..3] == [0x2001, 0x0002, 0])
+        // ORCHIDv2 `2001:20::/28`
+        || (segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0020)
+        // Deprecated site-local `fec0::/10`
+        || ((segs[0] & 0xffc0) == 0xfec0)
+        // NAT64 local-use `64:ff9b:1::/48`, IPv4-compatible `::/96`, 6to4 `2002::/16`, Teredo `2001::/32`
+        || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
+        || (segs[0..6] == [0, 0, 0, 0, 0, 0])
+        || (segs[0] == 0x2002)
+        || (segs[0] == 0x2001 && segs[1] == 0)
+}
+
 fn is_forbidden_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64
-        }
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
         IpAddr::V6(v6) => {
-            // `::ffff:a.b.c.d` must be judged by its embedded IPv4 address, otherwise
-            // `::ffff:127.0.0.1` / `::ffff:169.254.169.254` bypass the IPv4 rules.
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_forbidden_ip(IpAddr::V4(v4));
+            let (direct_v4, floor_readings) = embedded_ipv4_readings(v6);
+            if let Some(v4) = direct_v4 {
+                return is_forbidden_ipv4(v4);
             }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || v6.is_unique_local()
                 || v6.is_unicast_link_local()
+                || is_special_use_ipv6(v6)
+                || floor_readings.into_iter().any(is_forbidden_ipv4)
         }
     }
 }
 
 pub fn validate_public_url(raw_url: &str, allow_private: bool) -> Result<reqwest::Url, ToolError> {
-    let url = reqwest::Url::parse(raw_url)
+    let trimmed = raw_url.trim();
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(ToolError::InvalidArgs(
+            "URL contains invalid control characters".to_string(),
+        ));
+    }
+    let url = reqwest::Url::parse(trimmed)
         .map_err(|e| ToolError::InvalidArgs(format!("invalid URL '{raw_url}': {e}")))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(ToolError::InvalidArgs(format!(
@@ -267,11 +351,23 @@ mod tests {
         for url in [
             "http://[::ffff:127.0.0.1]/",
             "http://[::ffff:169.254.169.254]/latest/meta-data",
+            "http://[::ffff:0:127.0.0.1]/",
+            "http://[64:ff9b::127.0.0.1]/",
+            "http://[64:ff9b::169.254.169.254]/latest/meta-data",
+            "http://[64:ff9b:1::127.0.0.1]/",
+            "http://[2002:7f00:0001::]/",
+            "http://[2001:0000:a9fe:a9fe::]/",
+            "http://[::169.254.169.254]/",
+            "http://[fec0::1]/",
+            "http://[100::1]/",
             "http://[fe80::1]/",
             "http://127.0.0.1/",
+            "http://example.com\t/evil",
         ] {
             assert!(validate_public_url(url, false).is_err(), "{url}");
         }
+        assert!(validate_public_url("http://[64:ff9b::8.8.8.8]/", false).is_ok());
+        assert!(validate_public_url("http://[::ffff:8.8.8.8]/", false).is_ok());
         assert!(validate_public_url("http://[::ffff:127.0.0.1]/", true).is_ok());
     }
 }
