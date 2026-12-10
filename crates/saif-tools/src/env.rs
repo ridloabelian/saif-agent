@@ -369,7 +369,7 @@ impl OutputCapture {
         } else {
             &text
         };
-        saif_config::redact_sensitive_text(visible)
+        crate::secret_redact::redact_ecosystem_secrets(visible)
     }
 }
 

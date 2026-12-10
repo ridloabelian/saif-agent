@@ -4,10 +4,12 @@ pub mod cloud_env;
 pub mod env;
 pub mod fs_tools;
 pub mod fuzzy_match;
+pub mod governance_anchor;
 pub mod mcp;
 pub mod media_tools;
 pub mod patch_parser;
 pub mod registry;
+pub mod secret_redact;
 pub mod web_tools;
 
 #[cfg(test)]
@@ -72,6 +74,11 @@ pub use env::{
 };
 pub use fs_tools::is_pseudo_filesystem_write_path;
 pub use fuzzy_match::{fuzzy_find_and_replace, FuzzyReplaceResult};
+pub use governance_anchor::{
+    compute_governance_bundle_digest, compute_sub_ledger_merkle_root,
+    verify_governance_anchor_bundle, GovernanceVerificationIssue, GovernanceVerificationResult,
+    GOVERNANCE_ANCHOR_CONTRACT,
+};
 pub use mcp::{
     register_trusted_mcp_endpoints, register_trusted_mcp_entries, register_trusted_mcp_tools,
     sanitize_mcp_display_text, strip_mcp_meta_keys, validate_mcp_tool_schema, McpClient,
@@ -86,3 +93,4 @@ pub use registry::{
     register_default_toolsets, ToolContext, ToolError, ToolHandler, ToolRegistry, ToolsetCatalog,
     CORE_TOOLS,
 };
+pub use secret_redact::redact_ecosystem_secrets;

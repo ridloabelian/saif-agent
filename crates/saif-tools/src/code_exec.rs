@@ -285,8 +285,10 @@ pub async fn handle_execute_code(
     let out = out.map_err(|e| ToolError::Execution(format!("python3 execution failed: {e}")))?;
     // Mask secrets BEFORE any byte cap: truncating first can slice a token in half so the
     // redaction regexes no longer recognise (and therefore leak) the remaining prefix.
-    let stdout_raw = saif_config::redact_sensitive_text(&String::from_utf8_lossy(&out.stdout));
-    let stderr_raw = saif_config::redact_sensitive_text(&String::from_utf8_lossy(&out.stderr));
+    let stdout_raw =
+        crate::secret_redact::redact_ecosystem_secrets(&String::from_utf8_lossy(&out.stdout));
+    let stderr_raw =
+        crate::secret_redact::redact_ecosystem_secrets(&String::from_utf8_lossy(&out.stderr));
     let stderr = if stderr_raw.len() > MAX_STDERR_BYTES {
         let end = floor_char_boundary_up_to(&stderr_raw, MAX_STDERR_BYTES);
         format!("{}...", &stderr_raw[..end])

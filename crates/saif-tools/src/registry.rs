@@ -181,6 +181,7 @@ pub fn register_default_toolsets() -> ToolsetCatalog {
         "media",
         vec!["image_generate".into(), "video_generate".into()],
     );
+    cat.insert("governance", vec!["waqf_verify_governance_bundle".into()]);
     cat.insert("mcp", Vec::new());
     cat
 }
@@ -300,7 +301,8 @@ impl ToolRegistry {
                 .cloned()
                 .ok_or_else(|| ToolError::UnknownTool(name.to_string()))?
         };
-        handler.execute(args, ctx).await
+        let output = handler.execute(args, ctx).await?;
+        Ok(crate::secret_redact::redact_ecosystem_secrets(&output))
     }
 
     /// Lightweight Snowball-style BM25-inspired keyword/stem search over registered tool schemas.

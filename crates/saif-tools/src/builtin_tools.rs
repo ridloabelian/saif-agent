@@ -396,6 +396,21 @@ pub fn register_all_builtin_tools_with_cdp(
             registry: registry.clone(),
         }),
         Arc::new(DelegateTaskTool),
+        Arc::new(SimpleTool::new(
+            "waqf_verify_governance_bundle",
+            "governance",
+            "Cryptographically verify a waqf-governance-anchor-v1 JSON bundle (Merkle root, digest, record linkage, Nazhir <= 10%, MDR subsidy, frozen stages).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "bundle": { "type": "object" },
+                    "bundle_json": { "type": "string" }
+                }
+            }),
+            |args, _ctx| {
+                Box::pin(async move { handle_waqf_verify_governance_bundle(&args) })
+            },
+        )),
         Arc::new(ToolSearchTool {
             registry: registry.clone(),
         }),
@@ -404,6 +419,26 @@ pub fn register_all_builtin_tools_with_cdp(
     for t in tools {
         registry.register(t);
     }
+}
+
+fn handle_waqf_verify_governance_bundle(args: &Value) -> Result<String, ToolError> {
+    let bundle = if let Some(obj) = args.get("bundle") {
+        obj.clone()
+    } else if let Some(raw_json) = args.get("bundle_json").and_then(Value::as_str) {
+        serde_json::from_str::<Value>(raw_json)
+            .map_err(|e| ToolError::InvalidArgs(format!("invalid 'bundle_json': {e}")))?
+    } else if args.get("contract").is_some() {
+        args.clone()
+    } else {
+        return Err(ToolError::InvalidArgs(
+            "provide 'bundle' object, 'bundle_json' string, or anchor bundle root object"
+                .to_string(),
+        ));
+    };
+
+    let result = crate::governance_anchor::verify_governance_anchor_bundle(&bundle);
+    serde_json::to_string_pretty(&result)
+        .map_err(|e| ToolError::Execution(format!("failed to serialize verification result: {e}")))
 }
 
 type BoxFut =
@@ -3522,5 +3557,79 @@ mod tests {
         }
         assert!(detect_dangerous_command("echo '${a@Q}'").is_none());
         assert!(!detect_remote_vcs_writes("$'git' $'push' origin main").is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispatches_waqf_verify_governance_bundle_and_redacts_tool_outputs() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = test_ctx(tmp.path(), false, SaifConfig::default());
+        let registry = ToolRegistry::new();
+        register_all_builtin_tools(&registry, ProcessRegistry::new(), TodoStore::default());
+
+        assert!(registry
+            .get_definitions(&ctx, &[])
+            .iter()
+            .any(|d| d.name == "waqf_verify_governance_bundle"));
+
+        let merkle = crate::governance_anchor::compute_sub_ledger_merkle_root(&[]);
+        let genesis = "0".repeat(64);
+        let policy_hash = "2".repeat(64);
+        let mut bundle = json!({
+            "contract": crate::governance_anchor::GOVERNANCE_ANCHOR_CONTRACT,
+            "bundle_id": "bundle-tool-01",
+            "node_id": "nazhir-node-tool",
+            "exported_at_utc": "2026-12-10T08:00:00Z",
+            "genesis_hash": genesis,
+            "entry_count": 0,
+            "head_record_hash": genesis,
+            "sub_ledger_merkle_root": merkle,
+            "policy_snapshot": {
+                "policy_epoch": 1,
+                "updated_at_utc": "2026-12-10T08:00:00Z",
+                "frozen_stages": ["disbursement"],
+                "max_nazhir_share_ratio": 0.10,
+                "require_full_mdr_subsidy": true,
+                "block_odoo_mutations": true,
+                "policy_hash": policy_hash,
+            },
+            "entries": [],
+        });
+        let digest = crate::governance_anchor::compute_governance_bundle_digest(&bundle).unwrap();
+        bundle
+            .as_object_mut()
+            .unwrap()
+            .insert("bundle_digest".to_string(), json!(digest));
+
+        let ok_raw = registry
+            .dispatch(
+                "waqf_verify_governance_bundle",
+                json!({ "bundle": bundle }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let ok_parsed: Value = serde_json::from_str(&ok_raw).unwrap();
+        assert_eq!(ok_parsed["valid"], true);
+
+        let secret_file = ctx.cwd.join("leak_probe.txt");
+        let fr_val = format!("fr_{}_{}", "live", "toolprobe12345");
+        let ani_val = "tool_probe_sek_val";
+        fs::write(
+            &secret_file,
+            format!("{fr_val} {}={ani_val}\n", "ANI_SEK_KEY"),
+        )
+        .unwrap();
+        let read_out = registry
+            .dispatch(
+                "read_file",
+                json!({ "path": secret_file.to_string_lossy() }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!read_out.contains(&fr_val));
+        assert!(!read_out.contains(ani_val));
+        assert!(read_out.contains("[REDACTED_API_KEY]"));
+        assert!(read_out.contains("ANI_SEK_KEY=[REDACTED_SECRET]"));
     }
 }

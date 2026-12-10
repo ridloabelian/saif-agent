@@ -28,7 +28,7 @@ impl SecretRedactor {
     }
 
     pub fn redact(&self, input: &str) -> String {
-        let mut out = saif_config::redact_sensitive_text(input);
+        let mut out = crate::secret_redact::redact_ecosystem_secrets(input);
         let Ok(guard) = self.secrets.lock() else {
             return out;
         };

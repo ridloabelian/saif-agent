@@ -84,7 +84,7 @@ pub fn sanitize_mcp_display_text(raw: &str) -> String {
         }
         cleaned.push(ch);
     }
-    saif_config::redact_sensitive_text(&cleaned)
+    crate::secret_redact::redact_ecosystem_secrets(&cleaned)
 }
 
 fn check_mcp_text_safety(tool_name: &str, field: &str, text: &str) -> Result<(), String> {
