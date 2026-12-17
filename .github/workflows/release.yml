@@ -64,7 +64,7 @@ jobs:
             tar -czf "saif-${{ matrix.target }}.tar.gz" -C "$STAGE" .
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: saif-${{ matrix.target }}
           path: saif-*.${{ matrix.archive }}
